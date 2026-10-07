@@ -1,0 +1,11 @@
+spring.application.name=shopflow-demo
+
+
+#DB Connection
+
+spring.datasource.url=jdbc:postgresql://localhost:5432/shopflow
+spring.datasource.username=postgres
+spring.datasource.password=your pw here
+spring.jpa.hibernate.ddl-auto=update
+spring.jpa.show-sql=true
+spring.jpa.database-platform=org.hibernate.dialect.PostgreSQLDialect
