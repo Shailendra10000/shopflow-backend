@@ -1,6 +1,8 @@
 package com.shopflow.entity;
 
 import jakarta.persistence.*;
+
+import java.time.LocalDateTime;
 import java.util.List;
 
 @Entity
@@ -11,6 +13,9 @@ public class Order {
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private int id;
 
+    @Column(name = "created_at", updatable = false)
+    private LocalDateTime createdAt = LocalDateTime.now();
+
     @OneToMany(mappedBy = "order", cascade = CascadeType.ALL)
     private List<OrderItem> orderItems;
 
@@ -19,6 +24,10 @@ public class Order {
     private User user;
 
     public Order() {
+    }
+
+    public LocalDateTime getCreatedAt() {
+        return createdAt;
     }
 
     public Order(List<OrderItem> orderItems) {
