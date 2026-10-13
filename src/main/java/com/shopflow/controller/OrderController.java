@@ -56,7 +56,8 @@ public class OrderController {
         List<OrderItemResponseDTO> items = order.getOrderItems().stream()
                 .map(oi -> new OrderItemResponseDTO(
                         new ProductResponseDTO(oi.getProduct().getId(), oi.getProduct().getName(), oi.getProduct().getPrice()),
-                        oi.getQuantity()
+                        oi.getQuantity(),
+                        oi.getUnitPrice()
                 )).toList();
 
         return new OrderResponseDto(order.getId(), items);

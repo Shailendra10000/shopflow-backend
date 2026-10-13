@@ -19,6 +19,9 @@ public class OrderItem {
 
     private int quantity;
 
+    @Column(name = "unit_price")
+    private Double unitPrice;   // price at the moment of purchase
+
     public OrderItem() {
     }
 
@@ -26,6 +29,7 @@ public class OrderItem {
         this.order = order;
         this.product = product;
         this.quantity = quantity;
+        this.unitPrice = product.getPrice();   // snapshot, copied once at creation
     }
 
     public int getId() {
@@ -46,5 +50,9 @@ public class OrderItem {
 
     public int getQuantity() {
         return quantity;
+    }
+
+    public Double getUnitPrice() {
+        return unitPrice;
     }
 }
