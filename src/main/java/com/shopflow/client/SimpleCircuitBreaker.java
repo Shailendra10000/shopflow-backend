@@ -1,3 +1,4 @@
+/*
 package com.shopflow.client;
 
 public class SimpleCircuitBreaker {
@@ -55,4 +56,4 @@ public class SimpleCircuitBreaker {
     public synchronized State getState() {
         return state;
     }
-}
+}*/

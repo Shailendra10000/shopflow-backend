@@ -1,10 +1,10 @@
 package com.shopflow.client;
 
 import com.shopflow.exception.InventoryUnavailableException;
+import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
+import io.github.resilience4j.retry.annotation.Retry;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
-import org.springframework.web.client.HttpServerErrorException;
-import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
 
 import java.time.Duration;
@@ -13,10 +13,7 @@ import java.util.Map;
 @Component
 public class InventoryClient {
 
-    private static final int MAX_ATTEMPTS = 3;
-
     private final RestClient restClient;
-    private final SimpleCircuitBreaker breaker = new SimpleCircuitBreaker(3, 10_000);  // open after 3 failed calls, for 10 s
 
     public InventoryClient() {
         SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
@@ -29,41 +26,10 @@ public class InventoryClient {
                 .build();
     }
 
+    @Retry(name = "inventory", fallbackMethod = "stockFallback")
+    @CircuitBreaker(name = "inventory")
     public int getStock(int productId) {
-        if (!breaker.allowRequest()) {
-            System.out.println("circuit " + breaker.getState() + ": failing fast, no call made");
-            throw new InventoryUnavailableException("Inventory circuit is open", null);
-        }
-
-        // allowRequest() moved OPEN -> HALF_OPEN for us, so if the state is
-        // HALF_OPEN now, this call is the single trial probe: one attempt only.
-        boolean trial = breaker.getState() == SimpleCircuitBreaker.State.HALF_OPEN;
-        int attempts = trial ? 1 : MAX_ATTEMPTS;
-
-        RuntimeException lastError = null;
-
-        for (int attempt = 1; attempt <= attempts; attempt++) {
-            try {
-                int stock = fetchStock(productId);
-                breaker.recordSuccess();
-                return stock;
-            } catch (ResourceAccessException | HttpServerErrorException e) {
-                lastError = e;
-                System.out.println("getStock attempt " + attempt + "/" + attempts
-                        + " failed: " + e.getClass().getSimpleName()
-                        + (trial ? " (half-open trial)" : ""));
-                if (attempt < attempts) {
-                    pause(200L * attempt);
-                }
-            }
-        }
-
-        breaker.recordFailure();
-        System.out.println("circuit state after failure: " + breaker.getState());
-        throw new InventoryUnavailableException("Inventory service is unavailable", lastError);
-    }
-
-    private int fetchStock(int productId) {
+        System.out.println("calling stock service for product " + productId);
         Map<?, ?> body = restClient.get()
                 .uri("/stock/{id}", productId)
                 .retrieve()
@@ -72,12 +38,10 @@ public class InventoryClient {
         return ((Number) body.get("inStock")).intValue();
     }
 
-    private void pause(long millis) {
-        try {
-            Thread.sleep(millis);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new InventoryUnavailableException("Interrupted while waiting to retry", e);
-        }
+    // Same parameters as getStock, plus the exception.
+    // Runs when retries are used up, or when the circuit is open.
+    private int stockFallback(int productId, Throwable cause) {
+        System.out.println("fallback for product " + productId + ": " + cause.getClass().getSimpleName());
+        throw new InventoryUnavailableException("Inventory service is unavailable", cause);
     }
 }
