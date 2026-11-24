@@ -6,6 +6,7 @@ import com.shopflow.entity.Order;
 import com.shopflow.entity.OrderItem;
 import com.shopflow.entity.Product;
 import com.shopflow.entity.User;
+import com.shopflow.messaging.OrderEventPublisher;          // NEW
 import com.shopflow.repository.OrderRepository;
 import com.shopflow.repository.ProductRepository;
 import com.shopflow.repository.UserRepository;
@@ -21,15 +22,18 @@ public class OrderService {
     private ProductRepository productRepository;
     private UserRepository userRepository;
     private InventoryClient inventoryClient;
+    private OrderEventPublisher orderEventPublisher;         // NEW
 
     public OrderService(OrderRepository orderRepository,
                         ProductRepository productRepository,
                         UserRepository userRepository,
-                        InventoryClient inventoryClient) {
+                        InventoryClient inventoryClient,
+                        OrderEventPublisher orderEventPublisher) {   // NEW
         this.orderRepository = orderRepository;
         this.productRepository = productRepository;
         this.userRepository = userRepository;
         this.inventoryClient = inventoryClient;
+        this.orderEventPublisher = orderEventPublisher;      // NEW
     }
 
     public Order createOrder(List<OrderItemRequestDTO> itemRequests, String username) {
@@ -55,7 +59,9 @@ public class OrderService {
 
         order.setOrderItems(orderItems);
 
-        return orderRepository.save(order);
+        Order saved = orderRepository.save(order);           // CHANGED: keep the saved order
+        orderEventPublisher.orderPlaced(saved);              // NEW: publish the event
+        return saved;
     }
 
     public List<Order> getAllOrders() {
