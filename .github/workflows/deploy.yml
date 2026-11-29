@@ -3,18 +3,18 @@ name: Build and deploy ShopFlow
 on:
   push:
     branches: [main]
-  workflow_dispatch:        # also adds a "Run workflow" button in GitHub
+  workflow_dispatch:
 
 permissions:
-  id-token: write           # lets GitHub get an OIDC token for AWS
+  id-token: write
   contents: read
 
 env:
+  SERVICE: shopflow
+  ROLE_ARN: arn:aws:iam::944870884752:role/shopflow-github-deploy
   AWS_REGION: us-east-2
   ECR_REGISTRY: 944870884752.dkr.ecr.us-east-2.amazonaws.com
-  ECR_REPOSITORY: shopflow
   INSTANCE_ID: i-0cdc07fe8fd52cf82
-  ROLE_ARN: arn:aws:iam::944870884752:role/shopflow-github-deploy
 
 jobs:
   build-and-deploy:
@@ -34,25 +34,24 @@ jobs:
 
       - name: Build and push image
         run: |
-          IMAGE=$ECR_REGISTRY/$ECR_REPOSITORY
-          docker build -t $IMAGE:${{ github.sha }} -t $IMAGE:latest .
-          docker push $IMAGE:${{ github.sha }}
+          IMAGE=$ECR_REGISTRY/$SERVICE
+          docker build -t $IMAGE:$GITHUB_SHA -t $IMAGE:latest .
+          docker push $IMAGE:$GITHUB_SHA
           docker push $IMAGE:latest
 
-      - name: Deploy to EC2 via SSM
+      - name: Deploy to Kubernetes via SSM
         run: |
+          PARAMS=$(jq -n --arg s "$SERVICE" --arg img "$ECR_REGISTRY/$SERVICE:$GITHUB_SHA" '{commands: [
+            "set -e",
+            "export KUBECONFIG=/etc/rancher/k3s/k3s.yaml",
+            "kubectl set image deployment/\($s) \($s)=\($img)",
+            "kubectl rollout status deployment/\($s) --timeout=90s"
+          ]}')
           COMMAND_ID=$(aws ssm send-command \
             --instance-ids "$INSTANCE_ID" \
             --document-name "AWS-RunShellScript" \
-            --comment "Deploy shopflow ${GITHUB_SHA::7}" \
-            --parameters '{"commands":[
-              "set -e",
-              "cd /home/ubuntu/shopflow-infra",
-              "/snap/bin/aws ecr get-login-password --region us-east-2 | docker login --username AWS --password-stdin 944870884752.dkr.ecr.us-east-2.amazonaws.com",
-              "docker compose -f docker-compose.aws.yml pull shopflow",
-              "docker compose -f docker-compose.aws.yml up -d shopflow",
-              "docker image prune -f"
-            ]}' \
+            --comment "Deploy $SERVICE ${GITHUB_SHA::7}" \
+            --parameters "$PARAMS" \
             --query "Command.CommandId" --output text)
           echo "SSM command id: $COMMAND_ID"
           aws ssm wait command-executed --command-id "$COMMAND_ID" --instance-id "$INSTANCE_ID" || true
