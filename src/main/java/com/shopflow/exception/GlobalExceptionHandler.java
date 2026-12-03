@@ -1,28 +1,99 @@
 package com.shopflow.exception;
 
-import org.springframework.http.HttpStatus;
-import org.springframework.http.ResponseEntity;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.http.*;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.context.request.WebRequest;
+import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler;
 
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
+/**
+ * One place that turns exceptions from ANY controller into a consistent error response:
+ * ProblemDetail (RFC 9457) -> {"type","title","status","detail","instance", ...}.
+ * <p>
+ * Extends ResponseEntityExceptionHandler so Spring's own errors (unknown URL, wrong HTTP
+ * method, unreadable JSON...) also get proper 4xx ProblemDetail responses instead of
+ * falling into the catch-all at the bottom.
+ */
 @RestControllerAdvice
-public class GlobalExceptionHandler {
+public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
 
-    @ExceptionHandler(MethodArgumentNotValidException.class)
-    public ResponseEntity<Map<String, String>> handleValidation(MethodArgumentNotValidException ex) {
-        Map<String, String> errors = new HashMap<>();
+    private static final Logger log = LoggerFactory.getLogger(GlobalExceptionHandler.class);
+
+    // ---------- 400: @Valid failed -> tell the client WHICH fields are wrong ----------
+    @Override
+    protected ResponseEntity<Object> handleMethodArgumentNotValid(MethodArgumentNotValidException ex,
+                                                                  HttpHeaders headers,
+                                                                  HttpStatusCode status,
+                                                                  WebRequest request) {
+        Map<String, String> errors = new LinkedHashMap<>();
         ex.getBindingResult().getFieldErrors()
-                .forEach(error -> errors.put(error.getField(), error.getDefaultMessage()));
-        return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(errors);
+                .forEach(fe -> errors.putIfAbsent(fe.getField(), fe.getDefaultMessage()));
+
+        ProblemDetail pd = ex.getBody();          // Spring already built a 400 ProblemDetail
+        pd.setTitle("Invalid request");
+        pd.setDetail("Request validation failed");
+        pd.setProperty("errors", errors);
+        return ResponseEntity.status(status).headers(headers).body(pd);
     }
 
+    // ---------- 404: the thing asked for does not exist ----------
+    @ExceptionHandler(ProductNotFoundException.class)
+    public ProblemDetail handleProductNotFound(ProductNotFoundException ex) {
+        ProblemDetail pd = ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, ex.getMessage());
+        pd.setTitle("Product not found");
+        return pd;
+    }
+
+    // ---------- 409: valid request, but it conflicts with the current state ----------
+    @ExceptionHandler(UsernameAlreadyExistsException.class)
+    public ProblemDetail handleUsernameTaken(UsernameAlreadyExistsException ex) {
+        ProblemDetail pd = ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, ex.getMessage());
+        pd.setTitle("Username taken");
+        return pd;
+    }
+
+    @ExceptionHandler(InsufficientStockException.class)
+    public ProblemDetail handleInsufficientStock(InsufficientStockException ex) {
+        ProblemDetail pd = ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, ex.getMessage());
+        pd.setTitle("Insufficient stock");
+        return pd;
+    }
+
+    // The database refused (e.g. two registrations of the same name at the same instant).
+    // Log the real cause; never send SQL details to the client.
+    @ExceptionHandler(DataIntegrityViolationException.class)
+    public ProblemDetail handleDataConflict(DataIntegrityViolationException ex) {
+        log.warn("Data integrity violation: {}", ex.getMostSpecificCause().getMessage());
+        ProblemDetail pd = ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT,
+                "The request conflicts with existing data");
+        pd.setTitle("Conflict");
+        return pd;
+    }
+
+    // ---------- 503: a dependency is down (inventory-service / circuit breaker open) ----------
     @ExceptionHandler(InventoryUnavailableException.class)
-    public ResponseEntity<Map<String, String>> handleInventoryUnavailable(InventoryUnavailableException ex) {
-        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
-                .body(Map.of("message", "Stock check is temporarily unavailable. Please try again shortly."));
+    public ProblemDetail handleInventoryUnavailable(InventoryUnavailableException ex) {
+        log.warn("Inventory unavailable: {}", ex.getMessage());
+        ProblemDetail pd = ProblemDetail.forStatusAndDetail(HttpStatus.SERVICE_UNAVAILABLE,
+                "Stock check is temporarily unavailable. Please try again shortly.");
+        pd.setTitle("Service unavailable");
+        return pd;
+    }
+
+    // ---------- 500: anything we did not expect. Log everything, reveal nothing. ----------
+    @ExceptionHandler(Exception.class)
+    public ProblemDetail handleUnexpected(Exception ex) {
+        log.error("Unexpected error", ex);        // full stack trace goes to the LOGS only
+        ProblemDetail pd = ProblemDetail.forStatusAndDetail(HttpStatus.INTERNAL_SERVER_ERROR,
+                "Something went wrong. Please try again later.");
+        pd.setTitle("Internal error");
+        return pd;
     }
 }

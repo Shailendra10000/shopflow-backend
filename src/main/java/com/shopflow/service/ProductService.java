@@ -1,48 +1,40 @@
 package com.shopflow.service;
 
-
 import com.shopflow.entity.Product;
+import com.shopflow.exception.ProductNotFoundException;
 import com.shopflow.repository.ProductRepository;
-
 import org.springframework.stereotype.Service;
 
 import java.util.List;
-import java.util.Optional;
-
 
 @Service
 public class ProductService {
 
-    private ProductRepository productRepository;
-
+    private final ProductRepository productRepository;
 
     public ProductService(ProductRepository productRepository) {
         this.productRepository = productRepository;
     }
 
-    public List<Product> getAllProducts(){
-        List<Product> allProducts = productRepository.findAll();
-        return allProducts;
-
+    public List<Product> getAllProducts() {
+        return productRepository.findAll();
     }
 
-    public Product getProductById(int id){
-        Optional<Product> productById = productRepository.findById(id);
-        return productById.orElse(null);
+    // CHANGED: throws instead of returning null -> callers can't forget the null check
+    public Product getProductById(int id) {
+        return productRepository.findById(id)
+                .orElseThrow(() -> new ProductNotFoundException(id));
     }
 
-
-    public Product saveProduct(String name , double price){
-                   Product newProduct = new Product(name , price);
-        Product savedProduct = productRepository.save(newProduct);
-        return savedProduct;
+    public Product saveProduct(String name, double price) {
+        return productRepository.save(new Product(name, price));
     }
 
-    public boolean deleteProduct(int id) {
+    // CHANGED: throws instead of returning false
+    public void deleteProduct(int id) {
         if (!productRepository.existsById(id)) {
-            return false;
+            throw new ProductNotFoundException(id);
         }
         productRepository.deleteById(id);
-        return true;
     }
 }

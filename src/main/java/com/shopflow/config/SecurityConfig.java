@@ -1,6 +1,5 @@
 package com.shopflow.config;
 
-import com.shopflow.config.JwtAuthFilter;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
@@ -26,22 +25,16 @@ public class SecurityConfig {
 
     @Bean
     public SecurityFilterChain filterChain(HttpSecurity http, JwtAuthFilter jwtAuthFilter) throws Exception {
-        http
-                .cors(cors -> cors.configurationSource(corsConfigurationSource()))
-                .csrf(csrf -> csrf.disable())
-                .sessionManagement(session -> session
-                        .sessionCreationPolicy(SessionCreationPolicy.STATELESS))
-                .authorizeHttpRequests(auth -> auth
-                        .requestMatchers(HttpMethod.POST, "/auth/register").permitAll()
-                        .requestMatchers("/actuator/health/**").permitAll()
-                        .requestMatchers(HttpMethod.GET, "/actuator/prometheus").permitAll()
-                        .requestMatchers(HttpMethod.POST, "/auth/login").permitAll()
-                        .requestMatchers(HttpMethod.DELETE, "/products/**").hasRole("ADMIN")
-                        .requestMatchers(HttpMethod.GET, "/products/**").permitAll()
-                        .requestMatchers(HttpMethod.GET, "/orders").hasRole("ADMIN")
-                        .anyRequest().authenticated()
-                )
-                .addFilterBefore(jwtAuthFilter, UsernamePasswordAuthenticationFilter.class);
+        http.cors(cors -> cors.configurationSource(corsConfigurationSource())).csrf(csrf -> csrf.disable()).sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS)).authorizeHttpRequests(auth -> auth
+                // public
+                .requestMatchers(HttpMethod.POST, "/auth/register").permitAll().requestMatchers(HttpMethod.POST, "/auth/login").permitAll().requestMatchers("/actuator/health/**").permitAll().requestMatchers(HttpMethod.GET, "/actuator/prometheus").permitAll().requestMatchers("/error").permitAll()                                   // NEW: show real errors, not a fake 403
+                .requestMatchers(HttpMethod.GET, "/products/**").permitAll()
+                // admin only
+                .requestMatchers(HttpMethod.POST, "/products/**").hasRole("ADMIN")       // NEW: customers can't create products
+                .requestMatchers(HttpMethod.PUT, "/products/**").hasRole("ADMIN")        // NEW: or change prices
+                .requestMatchers(HttpMethod.DELETE, "/products/**").hasRole("ADMIN").requestMatchers(HttpMethod.GET, "/orders").hasRole("ADMIN")
+                // everything else: any logged-in user (object-level checks live in the services)
+                .anyRequest().authenticated()).addFilterBefore(jwtAuthFilter, UsernamePasswordAuthenticationFilter.class);
 
         return http.build();
     }
@@ -58,5 +51,4 @@ public class SecurityConfig {
         source.registerCorsConfiguration("/**", configuration);
         return source;
     }
-
 }

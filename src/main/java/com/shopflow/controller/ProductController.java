@@ -14,51 +14,40 @@ import java.util.List;
 @RestController
 public class ProductController {
 
-    private ProductService productService;
+    private final ProductService productService;
 
     public ProductController(ProductService productService) {
         this.productService = productService;
     }
 
-
     @GetMapping("/products")
-     public ResponseEntity<List<ProductResponseDTO>> allproducts (){
-
-         List<Product> allProducts = productService.getAllProducts();
-        List<ProductResponseDTO> list = allProducts.stream()
-                .map(p -> new ProductResponseDTO(p.getId(), p.getName(), p.getPrice())).toList();
+    public ResponseEntity<List<ProductResponseDTO>> allProducts() {
+        List<ProductResponseDTO> list = productService.getAllProducts().stream()
+                .map(this::toDto)
+                .toList();
         return ResponseEntity.ok(list);
     }
 
+    // CHANGED: no null check here anymore. A missing product throws ProductNotFoundException
+    // in the service, and GlobalExceptionHandler turns it into a 404 ProblemDetail.
     @GetMapping("/products/{id}")
-    public ResponseEntity<Object> getProductById(@PathVariable int id) {
-        Product productById = productService.getProductById(id);
-        if ( productById == null){
-            return ResponseEntity.status(HttpStatus.NOT_FOUND).body("Product with id " + id + " not found ");
-        }
-        ProductResponseDTO productResponseDTO = new ProductResponseDTO(productById.getId(), productById.getName(), productById.getPrice());
-
-        return ResponseEntity.ok(productResponseDTO);
+    public ResponseEntity<ProductResponseDTO> getProductById(@PathVariable int id) {
+        return ResponseEntity.ok(toDto(productService.getProductById(id)));
     }
 
     @PostMapping("/products")
     public ResponseEntity<ProductResponseDTO> createProduct(@Valid @RequestBody ProductRequestDTO request) {
-
         Product product = productService.saveProduct(request.getName(), request.getPrice());
-
-        ProductResponseDTO productResponseDTO = new ProductResponseDTO(product.getId(), product.getName(), product.getPrice());
-        return  ResponseEntity.status(HttpStatus.CREATED).body(productResponseDTO);
+        return ResponseEntity.status(HttpStatus.CREATED).body(toDto(product));
     }
 
     @DeleteMapping("/products/{id}")
-    public ResponseEntity<Object> deleteProduct(@PathVariable int id) {
-        boolean deleted = productService.deleteProduct(id);
-
-        if (!deleted) {
-            return ResponseEntity.status(HttpStatus.NOT_FOUND).body("Product with id " + id + " not found");
-        }
-
-        return ResponseEntity.status(HttpStatus.NO_CONTENT).build();
+    public ResponseEntity<Void> deleteProduct(@PathVariable int id) {
+        productService.deleteProduct(id);          // missing -> 404 via GlobalExceptionHandler
+        return ResponseEntity.noContent().build();
     }
 
+    private ProductResponseDTO toDto(Product p) {
+        return new ProductResponseDTO(p.getId(), p.getName(), p.getPrice());
+    }
 }
