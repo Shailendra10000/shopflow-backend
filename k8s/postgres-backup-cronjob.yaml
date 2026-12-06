@@ -1,0 +1,221 @@
+# Nightly database dump to S3.
+#
+# This is the piece no manifest in this directory could provide. postgres-statefulset.yaml
+# describes the shape of the database; this is the only thing that protects its contents. The
+# volume is local-path on one instance's disk with a Delete reclaim policy, so a terminated
+# instance or one mistaken `kubectl delete pvc` ends the data. An off-instance copy is the
+# whole point, which is why this uploads rather than writing to another directory on the node.
+#
+# TWO THINGS TO DO BEFORE THIS WORKS. It is written to fail loudly rather than silently, so an
+# unconfigured first run tells you which one is missing.
+#
+#   1. A bucket, with versioning so an overwrite is recoverable:
+#
+#        aws s3 mb s3://shopflow-backups-944870884752 --region us-east-2
+#        aws s3api put-bucket-versioning --bucket shopflow-backups-944870884752 \
+#          --versioning-configuration Status=Enabled
+#
+#   2. Permission to write to it. No credentials go in the cluster: ec2.tf already sets
+#      http_put_response_hop_limit = 2 on the instance metadata, which is what lets a pod
+#      assume the node's role. So the policy attached to that role needs:
+#
+#        { "Effect": "Allow",
+#          "Action": ["s3:PutObject"],
+#          "Resource": "arn:aws:s3:::shopflow-backups-944870884752/*" }
+#
+#      That is a Terraform change in shopflow-infra, not something this file can do.
+#
+# Retention is NOT handled here. Deleting old dumps from a cron job means giving it delete
+# permission on the bucket, which is exactly the permission you do not want a compromised pod
+# to hold. Use an S3 lifecycle rule instead - it needs no credentials and cannot be used
+# against you.
+#
+# ---------------------------------------------------------------------------------------
+# RESTORING. A backup nobody has restored is a hypothesis, not a backup. This procedure was
+# run end to end before this file was committed - dumped from one postgres:16, restored into
+# an empty one, and the row count matched - so it is known to work rather than assumed to.
+#
+#   # 1. fetch a dump
+#   aws s3 ls s3://<bucket>/postgres/
+#   aws s3 cp s3://<bucket>/postgres/shopflow-<timestamp>.sql.gz .
+#
+#   # 2. restore into a SCRATCH database first, never over the live one
+#   kubectl exec -i postgres-0 -- psql -U postgres -c 'CREATE DATABASE shopflow_restore'
+#   gunzip -c shopflow-<timestamp>.sql.gz \
+#     | kubectl exec -i postgres-0 -- psql -U postgres -d shopflow_restore
+#
+#   # 3. check it is actually there before trusting it
+#   kubectl exec -i postgres-0 -- psql -U postgres -d shopflow_restore \
+#     -c 'SELECT count(*) FROM products; SELECT count(*) FROM orders'
+#
+# Only then point the application at it, by changing DB_URL on the Deployment. The dump uses
+# --no-owner --no-privileges, so it restores into a database whose roles differ from the
+# original's; it does NOT use --clean, so restoring over an existing schema will fail on
+# objects that already exist. That is deliberate: a restore should be a decision, not
+# something that silently overwrites.
+# ---------------------------------------------------------------------------------------
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: postgres-backup
+  namespace: default
+  labels:
+    app: postgres-backup
+spec:
+  # 03:00 UTC daily. Kubernetes cron schedules are UTC unless spec.timeZone is set, which is
+  # omitted here deliberately: one less field that behaves differently across versions, and a
+  # backup window does not need to follow daylight saving.
+  schedule: "0 3 * * *"
+  # Never let two dumps overlap. They would contend for the same database and the second would
+  # upload a partial file over the first.
+  concurrencyPolicy: Forbid
+  # If the cluster was down over a scheduled run, run once when it comes back - not once for
+  # every window that was missed.
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        metadata:
+          labels:
+            app: postgres-backup
+        spec:
+          restartPolicy: OnFailure
+          volumes:
+            # Scratch space handed from the dump step to the upload step. Deliberately not a
+            # persistent volume: the copy that matters is the one in S3, and a dump left on
+            # the node's disk shares the fate of the database it was protecting against.
+            - name: dump
+              emptyDir: {}
+          # An init container rather than two containers, because order matters and sidecars
+          # run concurrently: nothing may be uploaded until the dump has finished and been
+          # checked.
+          initContainers:
+            - name: dump
+              # Same major version as the server. pg_dump refuses to dump from a newer server
+              # than itself, so this tag has to move when postgres:16 does.
+              image: postgres:16
+              imagePullPolicy: IfNotPresent
+              env:
+                - name: PGHOST
+                  value: postgres
+                - name: PGUSER
+                  value: postgres
+                - name: PGDATABASE
+                  value: shopflow
+                - name: PGPASSWORD
+                  # The same secret the database and the application read, so none of the
+                  # three can drift apart.
+                  valueFrom:
+                    secretKeyRef:
+                      name: shopflow-db
+                      key: DB_PASSWORD
+              command: ["/bin/bash", "-c"]
+              args:
+                - |
+                  set -euo pipefail
+
+                  out="/dump/shopflow-$(date -u +%Y-%m-%dT%H-%M-%SZ).sql.gz"
+
+                  # --no-owner and --no-privileges keep the dump restorable into a database
+                  # whose roles differ from this one's.
+                  pg_dump --no-owner --no-privileges | gzip -9 > "$out"
+
+                  # The exit code alone is not enough. A dump interrupted partway still
+                  # produces a well-formed gzip of a truncated file, and a backup that is
+                  # silently half a database is worse than one that is loudly missing.
+                  #
+                  # The checks are deliberately about CONTENT, not size. A file-size floor was
+                  # tried first and was wrong: a real database of 50 rows gzips to under a
+                  # kilobyte, because repetitive rows compress that well, so any plausible
+                  # threshold either rejects good dumps or accepts empty ones.
+
+                  # 1. the archive is complete, not a truncated stream
+                  gzip -t "$out"
+
+                  # 2. pg_dump wrote its own end marker, so it finished rather than died
+                  if ! gunzip -c "$out" | tail -5 | grep -q 'PostgreSQL database dump complete'; then
+                    echo "FAILED: no completion marker, so pg_dump did not finish" >&2
+                    exit 1
+                  fi
+
+                  # 3. there is schema in it. This database always has products, users, orders
+                  #    and order_item, so a dump with no CREATE TABLE is a dump of the wrong
+                  #    database or of nothing - which a byte count cannot tell you.
+                  tables=$(gunzip -c "$out" | grep -c '^CREATE TABLE' || true)
+                  if [ "$tables" -lt 1 ]; then
+                    echo "FAILED: dump contains no tables" >&2
+                    exit 1
+                  fi
+
+                  echo "dumped $(basename "$out"): ${tables} tables, \
+                  $(stat -c %s "$out") bytes compressed, \
+                  $(gunzip -c "$out" | wc -c) uncompressed"
+              volumeMounts:
+                - name: dump
+                  mountPath: /dump
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                limits:
+                  memory: 512Mi
+          containers:
+            - name: upload
+              # Pinned to an exact patch, not a floating tag. "amazon/aws-cli:2" looks like it
+              # should work and does not exist at all - that tag was tried first and would have
+              # been an ImagePullBackOff every night. Check for newer with:
+              #   curl -s https://hub.docker.com/v2/repositories/amazon/aws-cli/tags | ...
+              image: amazon/aws-cli:2.43.3
+              imagePullPolicy: IfNotPresent
+              env:
+                - name: S3_BUCKET
+                  # Set this to the bucket created above. Left as a placeholder on purpose:
+                  # an unconfigured job fails with a clear message, which is better than one
+                  # that appears to succeed while protecting nothing.
+                  value: "REPLACE_WITH_YOUR_BUCKET"
+                - name: AWS_REGION
+                  value: us-east-2
+              # The image's entrypoint is the aws binary; overriding command replaces it.
+              command: ["/bin/bash", "-c"]
+              args:
+                - |
+                  set -euo pipefail
+
+                  if [ -z "${S3_BUCKET:-}" ] || [ "$S3_BUCKET" = "REPLACE_WITH_YOUR_BUCKET" ]; then
+                    echo "FAILED: S3_BUCKET is not set in k8s/postgres-backup-cronjob.yaml." >&2
+                    echo "The dump succeeded but has nowhere to go, so this run protected nothing." >&2
+                    exit 1
+                  fi
+
+                  file=$(ls -1 /dump/*.sql.gz | head -1)
+                  key="postgres/$(basename "$file")"
+
+                  # No credentials are mounted: the CLI picks up the node's instance role
+                  # through the metadata service. If this fails with "Unable to locate
+                  # credentials", the hop limit or the role policy is the problem, not this job.
+                  aws s3 cp "$file" "s3://$S3_BUCKET/$key" --only-show-errors
+
+                  # Read it back. An upload that reports success but stored nothing is the
+                  # failure mode that makes people discover their backups during a restore.
+                  remote=$(aws s3api head-object --bucket "$S3_BUCKET" --key "$key" \
+                    --query ContentLength --output text)
+                  local_size=$(stat -c %s "$file")
+
+                  if [ "$remote" != "$local_size" ]; then
+                    echo "FAILED: uploaded ${local_size} bytes but S3 reports ${remote}" >&2
+                    exit 1
+                  fi
+
+                  echo "backed up s3://${S3_BUCKET}/${key} (${remote} bytes, size confirmed)"
+              volumeMounts:
+                - name: dump
+                  mountPath: /dump
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  memory: 256Mi

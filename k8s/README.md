@@ -215,20 +215,43 @@ So `kubectl delete pvc data-postgres-0` destroys the data immediately. The State
 `kubectl delete statefulset postgres` and the same outcome. The storage class also has
 `ALLOWVOLUMEEXPANSION=false`, so the 5Gi cannot be grown in place.
 
-### What this directory does not give you
+### The backup
 
-A backup. These files describe the *shape* of the system; nothing here protects its contents,
-and `local-path` means the data lives on one instance's disk. Terminating that instance loses
-the database, manifests or not.
+`postgres-backup-cronjob.yaml` dumps the database nightly at 03:00 UTC and uploads it to S3.
+It is the only thing here that protects the *contents* rather than the shape, which matters
+because `local-path` keeps the data on one instance's disk.
 
-The cheap first step is a scheduled dump to S3:
+**It needs two one-time steps before it does anything**, and is written to fail loudly rather
+than appear to work:
 
 ```bash
-kubectl exec postgres-0 -- pg_dump -U postgres shopflow | gzip > shopflow-$(date +%F).sql.gz
+# 1. a bucket, versioned so an overwrite is recoverable
+aws s3 mb s3://shopflow-backups-944870884752 --region us-east-2
+aws s3api put-bucket-versioning --bucket shopflow-backups-944870884752 \
+  --versioning-configuration Status=Enabled
 ```
 
-as a CronJob writing to a bucket. The durable answer is managed Postgres, or at least a
-storage class backed by an EBS volume that survives the instance.
+2. `s3:PutObject` on that bucket for the **instance role**, in `shopflow-infra`. No credentials
+   go in the cluster: `ec2.tf` already sets `http_put_response_hop_limit = 2`, which is what
+   lets a pod reach the instance metadata service and assume the node's role.
+
+Then set `S3_BUCKET` in the manifest and apply it. Force a run without waiting for 03:00:
+
+```bash
+kubectl create job --from=cronjob/postgres-backup backup-test-1
+kubectl logs job/backup-test-1 --all-containers
+```
+
+Retention belongs in an **S3 lifecycle rule**, not in the job. Deleting old dumps from a cron
+job means granting it delete permission on the bucket — the one permission you least want a
+compromised pod to hold.
+
+The restore procedure is in the manifest's header, and it was run end to end before the file
+was committed: dumped from one postgres:16, restored into an empty one, row counts matched.
+
+The durable answer remains managed Postgres, or a storage class backed by a volume that
+outlives the instance. A nightly dump bounds how much you can lose; it does not stop you
+losing a day.
 
 ## Still not in version control
 
