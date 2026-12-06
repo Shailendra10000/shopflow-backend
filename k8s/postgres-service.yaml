@@ -1,0 +1,24 @@
+# The database's address inside the cluster.
+#
+# Captured from the live object on 2026-12-06.
+#
+# clusterIP: None makes this headless - it allocates no virtual IP and no load balancing, and
+# DNS resolves straight to the pod. That is what a StatefulSet wants: callers reach a specific
+# instance, not one of several interchangeable ones. It is also what makes the stable name
+# postgres-0.postgres work, though with one replica nothing uses it.
+#
+# The application reaches this as postgres:5432, which is the host in DB_URL on the shopflow
+# Deployment.
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: default
+spec:
+  clusterIP: None
+  selector:
+    app: postgres
+  ports:
+    - port: 5432
+      targetPort: 5432
+      protocol: TCP

@@ -1,0 +1,120 @@
+# The database.
+#
+# Captured from the live object on 2026-12-06. Server-populated fields (uid, resourceVersion,
+# status, the last-applied annotation) are stripped, so this is a declaration rather than a
+# snapshot. Check it against the cluster with:
+#
+#     kubectl diff -f k8s/postgres-statefulset.yaml
+#
+# READ THIS BEFORE APPLYING. volumeClaimTemplates is immutable: Kubernetes rejects any change
+# to it on an existing StatefulSet, so this file cannot be used to resize or re-class the
+# volume. Its job is to let you rebuild the StatefulSet after losing the cluster, not to be
+# re-applied casually.
+#
+# WHAT THIS FILE DOES NOT PROTECT: the data. Three facts about the storage, all confirmed
+# against the cluster:
+#
+#  1. storageClassName is local-path, so the volume is a directory on the node's own disk
+#     (/var/lib/rancher/k3s/storage/...), not a network volume that can be re-attached. It
+#     survives a stop/start because the root EBS volume survives; terminating the instance
+#     destroys it.
+#
+#  2. The PersistentVolume's reclaim policy is DELETE, not Retain. Deleting the claim
+#     data-postgres-0 destroys the volume and the data immediately, with no undo. The
+#     persistentVolumeClaimRetentionPolicy below is what stands between a `kubectl delete
+#     statefulset postgres` and that outcome - it keeps the claim alive. Do not change it to
+#     Delete, and do not delete the claim by hand expecting to re-attach it.
+#
+#  3. The storage class has ALLOWVOLUMEEXPANSION=false, so the 5Gi cannot be grown. Combined
+#     with the immutable template above, more space means a new claim and a data migration,
+#     planned rather than improvised.
+#
+# There is no backup schedule anywhere in this repository, so this file records the shape of
+# the database and nothing about its contents. See the end of k8s/README.md.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  namespace: default
+spec:
+  replicas: 1
+  serviceName: postgres
+  podManagementPolicy: OrderedReady
+  revisionHistoryLimit: 10
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      partition: 0
+  # Retain on both counts, which is the safe setting and worth keeping: deleting the
+  # StatefulSet, or scaling it to zero, leaves the claim and therefore the data in place.
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 5432
+              protocol: TCP
+          env:
+            - name: POSTGRES_DB
+              value: shopflow
+            - name: POSTGRES_USER
+              value: postgres
+            - name: POSTGRES_PASSWORD
+              # The same secret and key the application reads, so the two cannot drift apart.
+              valueFrom:
+                secretKeyRef:
+                  name: shopflow-db
+                  key: DB_PASSWORD
+            - name: PGDATA
+              # A subdirectory of the mount, not the mount itself. initdb refuses to run in a
+              # directory that is not empty, and a fresh volume usually is not.
+              value: /var/lib/postgresql/data/pgdata
+          # Readiness only, no liveness probe - and that is the right choice for a database.
+          # A liveness probe restarts the container when it does not answer, which during a
+          # long recovery or a heavy query is the worst possible response: it interrupts the
+          # recovery and starts it again. Readiness alone takes it out of service without
+          # killing it.
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "postgres", "-d", "shopflow"]
+            periodSeconds: 5
+            timeoutSeconds: 1
+            failureThreshold: 3
+            successThreshold: 1
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 512Mi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File
+      dnsPolicy: ClusterFirst
+      restartPolicy: Always
+      schedulerName: default-scheduler
+      terminationGracePeriodSeconds: 30
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: local-path
+        volumeMode: Filesystem
+        resources:
+          requests:
+            storage: 5Gi

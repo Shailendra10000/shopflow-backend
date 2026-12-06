@@ -190,16 +190,49 @@ a deliberate, separate decision:
   has not happened — startup is ~20s — but the two numbers should agree.
 - **`ClusterIP` for the service**, once the gateway is proven to be carrying traffic.
 
+## The stateful pieces
+
+`postgres-statefulset.yaml`, `postgres-service.yaml`, `kafka-deployment.yaml` and
+`kafka-service.yaml` were captured from the live objects on 2026-12-06. Each file's header
+records what is deliberate and what is a liability; the two that matter most:
+
+**Kafka keeps nothing.** There is no volume, so the log directory is in the container's
+writable layer. Every restart loses every topic, message and consumer offset — and the pod has
+already restarted twice. Acceptable while `order-placed` events are a demonstration; not
+acceptable the moment anything depends on them being durable. Kafka also has
+`resources: {}`, so nothing bounds its memory on a single-node cluster.
+
+**The database's volume can be destroyed by one command.** The PersistentVolume's reclaim
+policy is `Delete`:
+
+```
+$ kubectl get pv
+pvc-ff1c53ec...   5Gi   RWO   Delete   Bound   default/data-postgres-0   local-path
+```
+
+So `kubectl delete pvc data-postgres-0` destroys the data immediately. The StatefulSet's
+`persistentVolumeClaimRetentionPolicy: Retain` is the only thing standing between
+`kubectl delete statefulset postgres` and the same outcome. The storage class also has
+`ALLOWVOLUMEEXPANSION=false`, so the 5Gi cannot be grown in place.
+
+### What this directory does not give you
+
+A backup. These files describe the *shape* of the system; nothing here protects its contents,
+and `local-path` means the data lives on one instance's disk. Terminating that instance loses
+the database, manifests or not.
+
+The cheap first step is a scheduled dump to S3:
+
+```bash
+kubectl exec postgres-0 -- pg_dump -U postgres shopflow | gzip > shopflow-$(date +%F).sql.gz
+```
+
+as a CronJob writing to a bucket. The durable answer is managed Postgres, or at least a
+storage class backed by an EBS volume that survives the instance.
+
 ## Still not in version control
 
-This directory covers the two applications in this repository. The rest of the cluster does
-not exist in any commit:
-
-- **`postgres-0`** — a StatefulSet with a PersistentVolumeClaim. This is the one that matters:
-  losing it means losing the definition of where your data lives.
-- **`kafka`**, **`inventory-service`**, **`notification-service`** — the last two are presumably
-  built from their own repositories, but nothing here records how they are deployed.
-
-The same risk that made this directory necessary still applies to those. Capturing them is a
-matter of `kubectl get statefulset postgres -o yaml` and so on, minus the server-populated
-fields.
+- **`inventory-service`** and **`notification-service`** — presumably built from their own
+  repositories, but nothing here records how they are deployed.
+- **Traefik** and the rest of `kube-system` — k3s manages those, so they are reproduced by
+  reinstalling k3s rather than by a manifest here.

@@ -1,0 +1,24 @@
+# Kafka's address inside the cluster.
+#
+# Captured from the live object on 2026-12-06. ClusterIP, so it is reachable only from inside
+# the cluster - which is correct: a PLAINTEXT broker with no authentication should never be
+# exposed beyond it.
+#
+# The application reaches this as kafka:9092, which is what KAFKA_SERVERS is set to on the
+# shopflow Deployment. Note the broker advertises itself by its fully qualified name,
+# kafka.default.svc.cluster.local:9092, so a client in another namespace would still be
+# redirected correctly - but moving this Service to another namespace means changing
+# KAFKA_ADVERTISED_LISTENERS to match.
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka
+  namespace: default
+spec:
+  type: ClusterIP
+  selector:
+    app: kafka
+  ports:
+    - port: 9092
+      targetPort: 9092
+      protocol: TCP

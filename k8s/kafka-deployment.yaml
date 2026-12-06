@@ -1,0 +1,101 @@
+# Kafka, single node, KRaft mode (no ZooKeeper).
+#
+# Captured from the live object on 2026-12-06. Server-populated fields are stripped.
+#
+#     kubectl diff -f k8s/kafka-deployment.yaml
+#
+# TWO THINGS TO KNOW BEFORE RELYING ON THIS BROKER, both true of the live object and
+# reproduced here deliberately rather than quietly fixed:
+#
+#  1. IT KEEPS NOTHING. There is no volume, so the log directory lives in the container's
+#     writable layer. Every restart loses every topic, every message and every consumer
+#     offset. The pod had restarted twice before this file was written, so that has already
+#     happened. Fine for a demo of order-placed events; not fine the moment anything needs
+#     those events to be durable. Fixing it means a StatefulSet with a volumeClaimTemplate
+#     mounted at /var/lib/kafka/data, not an edit to this file.
+#
+#  2. IT HAS NO RESOURCE LIMITS. `resources: {}` means the JVM sizes itself from the node's
+#     total memory and nothing stops it growing. On a single-node cluster that makes Kafka the
+#     most likely cause of the kubelet evicting something else - including the database. The
+#     service and the gateway both set limits; this does not.
+#
+# Replication factors are all 1 and there is one broker, so there is no redundancy of any
+# kind. That is the only coherent setting for a single node, but it means a broker restart is
+# an outage, not a failover.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kafka
+  namespace: default
+spec:
+  replicas: 1
+  revisionHistoryLimit: 10
+  progressDeadlineSeconds: 600
+  selector:
+    matchLabels:
+      app: kafka
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 25%
+      maxUnavailable: 25%
+  template:
+    metadata:
+      labels:
+        app: kafka
+    spec:
+      # Stops Kubernetes injecting a KAFKA_PORT variable for every Service in the namespace.
+      # Kafka reads KAFKA_-prefixed variables as configuration, so those injections collide
+      # with the real settings below.
+      enableServiceLinks: false
+      containers:
+        - name: kafka
+          image: apache/kafka:3.9.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 9092
+              protocol: TCP
+          env:
+            # KRaft: this one pod is both the broker and the controller, so there is no
+            # ZooKeeper to run alongside it.
+            - name: KAFKA_NODE_ID
+              value: "1"
+            - name: KAFKA_PROCESS_ROLES
+              value: broker,controller
+            - name: KAFKA_CONTROLLER_QUORUM_VOTERS
+              value: 1@localhost:9093
+            - name: KAFKA_LISTENERS
+              value: PLAINTEXT://:9092,CONTROLLER://:9093
+            # The address handed to clients after they connect. It must be reachable from
+            # inside the cluster and must match how producers were told to find the broker -
+            # a client that connects to kafka:9092 and is then redirected somewhere it cannot
+            # resolve fails on its first send, not at connection time.
+            - name: KAFKA_ADVERTISED_LISTENERS
+              value: PLAINTEXT://kafka.default.svc.cluster.local:9092
+            - name: KAFKA_LISTENER_SECURITY_PROTOCOL_MAP
+              value: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+            - name: KAFKA_CONTROLLER_LISTENER_NAMES
+              value: CONTROLLER
+            - name: KAFKA_INTER_BROKER_LISTENER_NAME
+              value: PLAINTEXT
+            # All 1, because there is one broker. Kafka's internal topics default to a
+            # replication factor of 3 and would refuse to be created otherwise.
+            - name: KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR
+              value: "1"
+            - name: KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR
+              value: "1"
+            - name: KAFKA_TRANSACTION_STATE_LOG_MIN_ISR
+              value: "1"
+            - name: KAFKA_NUM_PARTITIONS
+              value: "3"
+          # Empty, matching the live object. See note 2 in the header - this is the one value
+          # here most worth changing.
+          resources: {}
+          # No probes, also matching live. A readiness probe on 9092 would at least stop
+          # traffic reaching a broker that is still recovering its log after a restart.
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File
+      dnsPolicy: ClusterFirst
+      restartPolicy: Always
+      schedulerName: default-scheduler
+      terminationGracePeriodSeconds: 30
