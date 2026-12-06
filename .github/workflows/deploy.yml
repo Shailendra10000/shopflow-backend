@@ -114,11 +114,37 @@ jobs:
           # which from the message is how this step previously failed the whole pipeline over
           # a condition that was supposed to be a warning. The caller decides what a push
           # failure means for its application; this function only reports which half broke.
+          #
+          # The build is retried up to three times. An image build reaches the network
+          # repeatedly - the base image from Docker Hub, Maven itself via the wrapper, then
+          # every dependency from Maven Central - and any one of those dropping a connection
+          # used to fail a deploy outright. That is what happened on 36361d8:
+          #
+          #   wget: Failed to fetch .../apache-maven-3.9.16-bin.tar.gz
+          #
+          # a connection that died in 0.24s on a commit that touched only k8s YAML.
+          #
+          # Retried unconditionally rather than only for failures that look transient. Deciding
+          # from an error message which category a failure belongs to has been wrong twice in
+          # this pipeline already. A genuine compile error simply fails three times, and fails
+          # fast, because the layers before it are cached.
           build_and_push() {
             repo="$1"; dockerfile="$2"
             img="$ECR_REGISTRY/$repo"
 
-            docker build -f "$dockerfile" -t "$img:$GITHUB_SHA" -t "$img:latest" . || return 1
+            attempt=1
+            while true; do
+              if docker build -f "$dockerfile" -t "$img:$GITHUB_SHA" -t "$img:latest" .; then
+                break
+              fi
+              if [ "$attempt" -ge 3 ]; then
+                echo "::error::$repo failed to build on all $attempt attempts, so this is not a transient network failure."
+                return 1
+              fi
+              echo "::warning::$repo build attempt $attempt failed; retrying. Usually a dropped connection fetching the base image, Maven, or a dependency."
+              attempt=$((attempt + 1))
+              sleep $((attempt * 10))
+            done
 
             docker push "$img:$GITHUB_SHA" || return 2
             docker push "$img:latest" || return 2
