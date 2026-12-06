@@ -39,6 +39,13 @@ spring:
       redirects: dont-follow
 
 management:
+  # Explicit rather than relying on Boot's Kubernetes auto-detection, so
+  # /actuator/health/readiness and /actuator/health/liveness exist wherever this runs -
+  # including when it is run outside a cluster to reproduce a probe failure.
+  endpoint:
+    health:
+      probes:
+        enabled: true
   endpoints:
     web:
       exposure:

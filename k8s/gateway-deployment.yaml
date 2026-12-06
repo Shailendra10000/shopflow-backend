@@ -1,0 +1,97 @@
+# The gateway: the single public entry point in front of the service.
+#
+# Unlike shopflow-deployment.yaml, nothing like this exists in the cluster yet, so there is
+# nothing to reconcile - this file is the definition.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shopflow-gateway
+  labels:
+    app: shopflow-gateway
+spec:
+  # One replica for now. Two is safe for routing and correlation, but rate limiting would
+  # need Redis before it means anything across replicas (see gateway/README.md).
+  replicas: 1
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app: shopflow-gateway
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app: shopflow-gateway
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: /actuator/prometheus
+        prometheus.io/port: "8080"
+    spec:
+      containers:
+        # Name must match whatever the workflow passes to `kubectl set image`, i.e.
+        #   kubectl set image deployment/shopflow-gateway shopflow-gateway=<image>
+        - name: shopflow-gateway
+          # Requires an ECR repository named "shopflow-gateway" and a workflow step that
+          # builds gateway/Dockerfile. Neither exists yet - see k8s/README.md.
+          image: 944870884752.dkr.ecr.us-east-2.amazonaws.com/shopflow-gateway:latest
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            # The in-cluster address of the service, from shopflow-service.yaml. Locally this
+            # defaults to localhost:8090 instead, because the service owns 8080 there.
+            - name: SHOPFLOW_URI
+              value: http://shopflow:8080
+            - name: DEPLOY_ENV
+              value: production
+            - name: JAVA_TOOL_OPTIONS
+              value: "-XX:MaxRAMPercentage=75"
+          resources:
+            # Leaner than the service: no JPA, no Kafka client, no connection pool - it only
+            # proxies.
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 512Mi
+          # Faster than the service's budget (12 x 5s = 60s) because there is no database or
+          # entity manager to initialise.
+          startupProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: http
+            periodSeconds: 5
+            failureThreshold: 12
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: http
+            periodSeconds: 20
+            failureThreshold: 3
+          # Note what these probes do NOT do: they say nothing about whether the service
+          # behind the gateway is up. That is deliberate. Tying the gateway's readiness to its
+          # upstream means a service outage also removes the thing that would have returned a
+          # useful error, and makes the outage look like a gateway failure.
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}

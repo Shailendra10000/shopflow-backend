@@ -1,0 +1,25 @@
+# Public entry point.
+#
+# type: LoadBalancer works on k3s without a cloud provider, because k3s ships svclb
+# (klipper-lb), which binds the port on the node itself. On a single-node box this is the
+# least machinery that gets you a real port 80.
+#
+# Alternatives, if this does not suit the host:
+#   - type: NodePort, and reach it on the node's assigned 30000-32767 port
+#   - keep this ClusterIP and put a Traefik Ingress in front, which is also where TLS
+#     belongs. k3s already runs Traefik. That is the right move before this is public:
+#     the gateway currently serves plain HTTP (see gateway/README.md).
+apiVersion: v1
+kind: Service
+metadata:
+  name: shopflow-gateway
+  labels:
+    app: shopflow-gateway
+spec:
+  type: LoadBalancer
+  selector:
+    app: shopflow-gateway
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

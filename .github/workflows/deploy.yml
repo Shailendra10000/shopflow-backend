@@ -160,7 +160,7 @@ jobs:
             "set -e",
             "export KUBECONFIG=/etc/rancher/k3s/k3s.yaml",
             "kubectl set image deployment/\($s) \($s)=\($img)",
-            "kubectl rollout status deployment/\($s) --timeout=90s"
+            "kubectl rollout status deployment/\($s) --timeout=180s"
           ]}')
 
           # Guarded for the same reason as the preflight: -e is on, so a bare assignment from

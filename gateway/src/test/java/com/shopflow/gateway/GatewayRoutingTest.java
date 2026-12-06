@@ -132,6 +132,22 @@ class GatewayRoutingTest {
         assertThat(forwardedPaths).isEmpty();
     }
 
+    /**
+     * The probe paths in k8s/gateway-deployment.yaml. They only exist because
+     * management.endpoint.health.probes.enabled is set, and a wrong or missing path here is a
+     * CrashLoopBackOff in the cluster rather than a visible error, so it is worth pinning.
+     */
+    @Test
+    void exposesTheKubernetesProbeGroups() throws Exception {
+        for (String probe : new String[]{"/actuator/health/readiness", "/actuator/health/liveness"}) {
+            HttpResponse<String> response = get(probe, null);
+
+            assertThat(response.statusCode()).as("%s must answer 200", probe).isEqualTo(200);
+            assertThat(response.body()).contains("UP");
+        }
+        assertThat(forwardedPaths).isEmpty();
+    }
+
     private HttpResponse<String> get(String path, String requestId) throws Exception {
         HttpRequest.Builder request = HttpRequest.newBuilder()
                 .uri(URI.create("http://localhost:" + this.gatewayPort + path))

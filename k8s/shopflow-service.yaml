@@ -1,0 +1,26 @@
+# Internal address for the service.
+#
+# RECONCILE BEFORE APPLYING: ClusterIP is what this should be once the gateway is the public
+# entry point - the service becomes reachable only from inside the cluster. If the live
+# Service is currently NodePort or LoadBalancer, applying this REMOVES the way you reach the
+# API today. Check first:
+#
+#     sudo k3s kubectl get svc shopflow
+#
+# Deploy the gateway first, confirm traffic flows through it, and only then narrow this.
+apiVersion: v1
+kind: Service
+metadata:
+  name: shopflow
+  labels:
+    app: shopflow
+spec:
+  type: ClusterIP
+  selector:
+    app: shopflow
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+# The gateway reaches this as http://shopflow:8080, which is what SHOPFLOW_URI is set to in
+# gateway-deployment.yaml.
