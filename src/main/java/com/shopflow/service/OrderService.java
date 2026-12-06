@@ -41,9 +41,9 @@ public class OrderService {
         this.orderEventPublisher = orderEventPublisher;
     }
 
+    @Transactional   // NEW: order + stock changes commit together, or all roll back
     public Order createOrder(List<OrderItemRequestDTO> itemRequests, String username) {
-        // The token was valid, so a missing user means our data is inconsistent (e.g. user deleted
-        // after login). That's unexpected -> IllegalStateException -> 500, and it gets logged.
+        // The token was valid, so a missing user means our data is inconsistent -> 500 + logged.
         User user = userRepository.findByUsername(username)
                 .orElseThrow(() -> new IllegalStateException("Authenticated user not found: " + username));
 
@@ -53,20 +53,28 @@ public class OrderService {
         List<OrderItem> orderItems = new ArrayList<>();
         for (OrderItemRequestDTO itemRequest : itemRequests) {
             Product product = productRepository.findById(itemRequest.getProductId())
-                    .orElseThrow(() -> new ProductNotFoundException(itemRequest.getProductId()));   // CHANGED: 404
+                    .orElseThrow(() -> new ProductNotFoundException(itemRequest.getProductId()));
 
+            // Pre-check with inventory-service (keeps the circuit-breaker demo).
             int available = inventoryClient.getStock(product.getId());
             if (available < itemRequest.getQuantity()) {
-                throw new InsufficientStockException(                                         // CHANGED: 409
-                        product.getName(), itemRequest.getQuantity(), available);
+                throw new InsufficientStockException(product.getName(), itemRequest.getQuantity(), available);
             }
+
+            // NEW: the real stock lives in OUR products table now.
+            // No save() needed: 'product' is managed by Hibernate, so the change is written
+            // automatically as  UPDATE products SET stock=?, version=version+1 WHERE id=? AND version=?
+            product.decreaseStock(itemRequest.getQuantity());
 
             orderItems.add(new OrderItem(order, product, itemRequest.getQuantity()));
         }
 
         order.setOrderItems(orderItems);
 
-        Order saved = orderRepository.save(order);
+        // CHANGED: saveAndFlush instead of save. It sends all pending SQL NOW (order insert +
+        // product updates), so a @Version conflict is detected HERE, before we publish to Kafka.
+        Order saved = orderRepository.saveAndFlush(order);
+
         orderEventPublisher.orderPlaced(saved);
         return saved;
     }

@@ -1,6 +1,6 @@
 package com.shopflow.entity;
 
-
+import com.shopflow.exception.InsufficientStockException;
 import jakarta.persistence.*;
 
 @Entity
@@ -10,8 +10,21 @@ public class Product {
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private int id;
+
     private String name;
+
     private double price;
+
+    // NEW: how many units can still be sold.
+    // "default 0" so existing rows get a value when Hibernate adds the column (ddl-auto=update).
+    @Column(nullable = false, columnDefinition = "integer default 0")
+    private int stock;
+
+    // NEW: the "stamp" for optimistic locking. Hibernate adds "AND version = ?" to every
+    // UPDATE of this row and increments it on success. We never set it ourselves (no setter).
+    @Version
+    @Column(nullable = false, columnDefinition = "bigint default 0")
+    private long version;
 
     public Product() {
     }
@@ -19,6 +32,18 @@ public class Product {
     public Product(String name, double price) {
         this.name = name;
         this.price = price;
+    }
+
+    // NEW: the stock rule lives IN the entity: the only way to reduce stock,
+    // so nobody can ever make it negative by mistake.
+    public void decreaseStock(int quantity) {
+        if (quantity <= 0) {
+            throw new IllegalArgumentException("Quantity must be positive");
+        }
+        if (stock < quantity) {
+            throw new InsufficientStockException(name, quantity, stock);
+        }
+        stock -= quantity;
     }
 
     public int getId() {
@@ -43,5 +68,13 @@ public class Product {
 
     public void setPrice(double price) {
         this.price = price;
+    }
+
+    public int getStock() {
+        return stock;
+    }
+
+    public long getVersion() {
+        return version;
     }
 }
