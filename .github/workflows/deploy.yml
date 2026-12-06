@@ -106,47 +106,59 @@ jobs:
           set -uo pipefail
 
           # $1 repository, $2 dockerfile.
-          # 0 = pushed, 2 = the ECR repository does not exist, 1 = anything else.
+          # 0 = pushed, 1 = the image did not build, 2 = it built but could not be pushed.
+          #
+          # Build and push are reported separately rather than matched against the registry's
+          # error text. A push can fail because the repository does not exist, or because the
+          # deploy role is not allowed to write to that particular repository - and guessing
+          # which from the message is how this step previously failed the whole pipeline over
+          # a condition that was supposed to be a warning. The caller decides what a push
+          # failure means for its application; this function only reports which half broke.
           build_and_push() {
             repo="$1"; dockerfile="$2"
             img="$ECR_REGISTRY/$repo"
 
             docker build -f "$dockerfile" -t "$img:$GITHUB_SHA" -t "$img:latest" . || return 1
 
-            push_rc=0
-            docker push "$img:$GITHUB_SHA" >/tmp/push-"$repo".log 2>&1 || push_rc=$?
-            cat /tmp/push-"$repo".log
-            if [ "$push_rc" -ne 0 ]; then
-              grep -qiE "does not exist|name unknown" /tmp/push-"$repo".log && return 2
-              return 1
-            fi
-
-            docker push "$img:latest" || return 1
+            docker push "$img:$GITHUB_SHA" || return 2
+            docker push "$img:latest" || return 2
             return 0
           }
 
           # Guarded with "|| rc=$?" because GitHub runs this step as `bash -e`, so a bare call
           # to a function that returns non-zero would abort before the case below.
+          #
+          # For the service, both halves are fatal: it has been shipping from this repository
+          # for weeks, so anything failing here is a real regression.
           rc=0
           build_and_push "$SERVICE" Dockerfile || rc=$?
           case "$rc" in
             0) ;;
-            2) echo "::error::ECR repository '$SERVICE' does not exist. Create it once:"
+            1) echo "::error::The $SERVICE image did not build."; exit 1 ;;
+            *) echo "::error::The $SERVICE image built but could not be pushed. The registry error is above."
+               echo "If it mentions the repository not existing:"
                echo "    aws ecr create-repository --repository-name $SERVICE --region $AWS_REGION"
                exit 1 ;;
-            *) echo "::error::Building or pushing the $SERVICE image failed."; exit 1 ;;
           esac
 
+          # For the gateway, only a broken build is fatal. Every way the registry can refuse
+          # the image is a setup step that has not happened yet, and none of them is a reason
+          # to stop the service from shipping.
           gateway_pushed=false
           rc=0
           build_and_push "$GATEWAY" gateway/Dockerfile || rc=$?
           case "$rc" in
             0) gateway_pushed=true ;;
-            2) echo "::warning::ECR repository '$GATEWAY' does not exist, so the gateway image was not pushed."
-               echo "Create it once, then re-run this workflow:"
-               echo "    aws ecr create-repository --repository-name $GATEWAY --region $AWS_REGION"
+            1) echo "::error::The $GATEWAY image did not build - that is a real break, not a setup gap."
+               exit 1 ;;
+            *) echo "::warning::The $GATEWAY image built but could not be pushed, so the gateway was skipped. The registry error is above."
+               echo "Two things it is usually waiting on:"
+               echo "  1. the repository does not exist yet:"
+               echo "       aws ecr create-repository --repository-name $GATEWAY --region $AWS_REGION"
+               echo "  2. $ROLE_ARN is allowed to write to the $SERVICE repository but not to $GATEWAY."
+               echo "     Widen the ecr:* resource in its policy to cover both, for example"
+               echo "     arn:aws:ecr:$AWS_REGION:<account>:repository/shopflow*"
                echo "The $SERVICE deploy below is unaffected." ;;
-            *) echo "::error::Building the $GATEWAY image failed."; exit 1 ;;
           esac
 
           echo "gateway_pushed=$gateway_pushed" >> "$GITHUB_OUTPUT"
