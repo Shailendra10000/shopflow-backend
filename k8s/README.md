@@ -1,17 +1,42 @@
 # Kubernetes manifests
 
 ```
-client ──▶ svc/shopflow :8080 (LoadBalancer) ──▶ deploy/shopflow ──▶ postgres, kafka, inventory-service
-                                                        ▲
-           svc/shopflow-gateway :80 ──▶ deploy/shopflow-gateway ──┘   (not deployed yet)
+                  ┌─ :8080 ─────────────────────────▶ svc/shopflow ──▶ deploy/shopflow ──▶ postgres
+client ──▶ node ──┤                                        ▲                               kafka
+                  └─ :80 ─▶ traefik ─▶ ingress ─▶ svc/shopflow-gateway ─▶ deploy/shopflow-gateway
+                            (kube-system)             (ClusterIP)
 ```
 
 | File | State |
 |---|---|
 | `shopflow-deployment.yaml` | reconciled against the live object — applying is a no-op |
 | `shopflow-service.yaml` | reconciled — `LoadBalancer`, port 8080, nodePort 32311 |
-| `gateway-deployment.yaml` | new; nothing like it exists in the cluster yet |
-| `gateway-service.yaml` | new |
+| `gateway-deployment.yaml` | new |
+| `gateway-service.yaml` | `ClusterIP` — **not** LoadBalancer, see below |
+| `gateway-ingress.yaml` | new — Traefik serves the gateway on port 80 |
+
+## Why the gateway is not a LoadBalancer
+
+The first version of `gateway-service.yaml` asked for `type: LoadBalancer` on port 80. That can
+never work here, and the symptom is a Service stuck at `EXTERNAL-IP <pending>` rather than an
+error. k3s runs Traefik as its ingress controller, and Traefik's own LoadBalancer already owns
+both ports:
+
+```
+$ kubectl get svc -n kube-system traefik
+traefik  LoadBalancer  10.43.205.248  172.31.46.38  80:31162/TCP,443:30720/TCP
+```
+
+A second LoadBalancer wanting port 80 leaves svclb unable to bind it. The gateway therefore
+sits behind Traefik: its Service is `ClusterIP`, and `gateway-ingress.yaml` routes `/` to it.
+
+The Ingress hands over **everything** rather than listing `/auth`, `/products` and `/orders`.
+Routing is the gateway's job, and duplicating it would mean changing every future route in two
+places. It is also where TLS belongs — add a `host:` and a `tls:` block when there is a domain,
+which is why the gateway itself only serves plain HTTP.
+
+Note that `kubectl get svc` shows only the `default` namespace, so Traefik does not appear in
+it. Use `kubectl get svc -A` when something is unexpectedly `<pending>`.
 
 The two `shopflow` files were originally written blind and marked `RECONCILE`, because the
 Deployment had been created by hand on the node and was in no commit. They were corrected
@@ -81,10 +106,24 @@ arn:aws:ecr:us-east-2:944870884752:repository/shopflow*
 **3. Apply the manifests** once a run has pushed an image:
 
 ```bash
-kubectl apply -f k8s/gateway-deployment.yaml -f k8s/gateway-service.yaml
-kubectl get pods -l app=shopflow-gateway
-curl -i http://<node-ip>/products        # the gateway answers on port 80
+kubectl apply -f k8s/gateway-deployment.yaml \
+              -f k8s/gateway-service.yaml \
+              -f k8s/gateway-ingress.yaml
+kubectl get pods,svc,ingress -l app=shopflow-gateway
 ```
+
+The Service should read `ClusterIP` with no external IP — that is correct, Traefik provides the
+public address. Test from the node first, then from outside:
+
+```bash
+curl -i http://localhost/products          # through traefik -> ingress -> gateway -> service
+curl -i http://3.17.69.212/products        # the same, from the internet
+```
+
+**4. Allow port 80 inbound** in the EC2 security group if the second command cannot connect.
+Traefik was already listening on 80 before any of this, yet an external request got no
+connection at all rather than a 404 from Traefik — which means the security group is blocking
+it. Both the port conflict and the firewall rule had to be fixed; neither alone is enough.
 
 From then on the pipeline rolls the gateway automatically, like the service.
 

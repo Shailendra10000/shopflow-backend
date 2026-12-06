@@ -1,25 +1,28 @@
-# Public entry point.
+# Internal address for the gateway. ClusterIP, deliberately not LoadBalancer.
 #
-# type: LoadBalancer works on k3s without a cloud provider, because k3s ships svclb
-# (klipper-lb), which binds the port on the node itself. On a single-node box this is the
-# least machinery that gets you a real port 80.
+# An earlier version of this file asked for type: LoadBalancer on port 80, which can never
+# work on this cluster. k3s runs Traefik as its ingress controller, and Traefik's own
+# LoadBalancer already owns 80 and 443 on the node:
 #
-# Alternatives, if this does not suit the host:
-#   - type: NodePort, and reach it on the node's assigned 30000-32767 port
-#   - keep this ClusterIP and put a Traefik Ingress in front, which is also where TLS
-#     belongs. k3s already runs Traefik. That is the right move before this is public:
-#     the gateway currently serves plain HTTP (see gateway/README.md).
+#   $ kubectl get svc -n kube-system traefik
+#   traefik  LoadBalancer  10.43.205.248  172.31.46.38  80:31162/TCP,443:30720/TCP
+#
+# A second LoadBalancer asking for port 80 leaves svclb unable to bind it, so the Service sits
+# at EXTERNAL-IP <pending> forever. Public access comes through gateway-ingress.yaml instead,
+# which uses the Traefik that is already there rather than competing with it.
 apiVersion: v1
 kind: Service
 metadata:
   name: shopflow-gateway
+  namespace: default
   labels:
     app: shopflow-gateway
 spec:
-  type: LoadBalancer
+  type: ClusterIP
   selector:
     app: shopflow-gateway
   ports:
     - name: http
       port: 80
       targetPort: http
+      protocol: TCP

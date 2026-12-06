@@ -1,0 +1,36 @@
+# Public entry point, served by the Traefik that k3s already runs.
+#
+# Everything is handed to the gateway at "/" rather than listing /auth, /products and /orders
+# here. Routing is the gateway's job; duplicating it at the Ingress would mean making every
+# future route change in two places and keeping them in step. An unrouted path still stops at
+# the gateway, which answers 404 without forwarding anything to the service.
+#
+# No host rule, so this matches any Host header and the API answers on the node's address.
+# When there is a domain, add `host:` and a `tls:` block here - this is the place a
+# cert-manager certificate attaches, and the reason the gateway itself serves plain HTTP.
+#
+# Careful if you add another Ingress later: a hostless catch-all on "/" will shadow it. Give
+# both of them host rules at that point.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: shopflow-gateway
+  namespace: default
+  labels:
+    app: shopflow-gateway
+spec:
+  # k3s names its bundled IngressClass "traefik" and marks it the default. Confirm with
+  #   kubectl get ingressclass
+  # If the name differs, change it here; if you would rather rely on the default class,
+  # delete this line entirely.
+  ingressClassName: traefik
+  rules:
+    - http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: shopflow-gateway
+                port:
+                  number: 80
