@@ -5,6 +5,7 @@ import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletRequestWrapper;
 import jakarta.servlet.http.HttpServletResponse;
+import jakarta.servlet.http.HttpServletResponseWrapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
@@ -65,7 +66,8 @@ public class RequestCorrelationFilter extends OncePerRequestFilter {
         MDC.put(HTTP_METHOD, request.getMethod());
         MDC.put(URL_PATH, request.getRequestURI());
 
-        // Before the chain: headers freeze once the response is committed.
+        // Set on the real response, before the chain: headers freeze once the response is
+        // committed, and for a proxied request that happens as the body is streamed back.
         response.setHeader(REQUEST_ID_HEADER, traceId);
 
         // Only wrap when the forwarded request would otherwise carry the wrong id - either
@@ -75,8 +77,13 @@ public class RequestCorrelationFilter extends OncePerRequestFilter {
                 ? request
                 : new TraceIdRequest(request, traceId);
 
+        // The service runs this same filter and sets the header on its own response, which the
+        // proxy then copies onto ours - so the caller used to receive X-Request-Id twice. The
+        // wrapper drops any later attempt to write it, keeping the value set just above.
+        HttpServletResponse single = new SingleTraceIdResponse(response);
+
         try {
-            filterChain.doFilter(forwarded, response);
+            filterChain.doFilter(forwarded, single);
         } finally {
             if (!isProbe(request)) {
                 long durationMs = (System.nanoTime() - startedAt) / 1_000_000;
@@ -102,6 +109,39 @@ public class RequestCorrelationFilter extends OncePerRequestFilter {
 
     private static boolean isProbe(HttpServletRequest request) {
         return request.getRequestURI().startsWith("/actuator");
+    }
+
+    /**
+     * Keeps exactly one X-Request-Id on the response.
+     * <p>
+     * Both applications set this header, so a proxied response carried it twice: once from
+     * this filter and once copied back from the service. The values always matched, but a
+     * client reading "the" header got both joined with a comma.
+     * <p>
+     * The id this filter already set wins, because the gateway is what mints it. Note that
+     * Spring Cloud Gateway's own DedupeResponseHeader filter cannot fix this: the two writes
+     * happen in different layers, and a route filter sees only the functional ServerResponse,
+     * not the raw servlet response written here.
+     */
+    private static final class SingleTraceIdResponse extends HttpServletResponseWrapper {
+
+        private SingleTraceIdResponse(HttpServletResponse response) {
+            super(response);
+        }
+
+        @Override
+        public void addHeader(String name, String value) {
+            if (!REQUEST_ID_HEADER.equalsIgnoreCase(name)) {
+                super.addHeader(name, value);
+            }
+        }
+
+        @Override
+        public void setHeader(String name, String value) {
+            if (!REQUEST_ID_HEADER.equalsIgnoreCase(name)) {
+                super.setHeader(name, value);
+            }
+        }
     }
 
     /**

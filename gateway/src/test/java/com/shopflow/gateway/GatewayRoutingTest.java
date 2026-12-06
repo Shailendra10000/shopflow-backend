@@ -50,11 +50,19 @@ class GatewayRoutingTest {
     static void startUpstream() throws IOException {
         upstream = HttpServer.create(new InetSocketAddress(0), 0);
         upstream.createContext("/", exchange -> {
-            forwardedRequestIds.add(String.valueOf(exchange.getRequestHeaders().getFirst("X-Request-Id")));
+            String inboundId = exchange.getRequestHeaders().getFirst("X-Request-Id");
+            forwardedRequestIds.add(String.valueOf(inboundId));
             forwardedPaths.add(exchange.getRequestURI().getPath());
 
             byte[] body = "{\"upstream\":\"reached\"}".getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().add("Content-Type", "application/json");
+            // The real service echoes the id back on its own response, because it runs the
+            // same correlation filter. The stub has to do that too: without it the duplicate
+            // response header this guards against cannot be reproduced, which is exactly how
+            // it reached production unnoticed.
+            if (inboundId != null) {
+                exchange.getResponseHeaders().add("X-Request-Id", inboundId);
+            }
             exchange.sendResponseHeaders(200, body.length);
             try (OutputStream out = exchange.getResponseBody()) {
                 out.write(body);
@@ -91,6 +99,28 @@ class GatewayRoutingTest {
         assertThat(echoed).matches("[0-9a-f]{32}");
         // The whole point: the id the caller sees is the id the service logged under.
         assertThat(forwardedRequestIds).containsExactly(echoed);
+    }
+
+    /**
+     * Found in production by the Postman suite, not by this test class: the gateway sets
+     * X-Request-Id before forwarding, and the proxy then copies the service's identical header
+     * back, so a proxied response carried it twice. The values matched, but a client reading
+     * "the" header got both joined together.
+     * <p>
+     * The stub upstream now echoes the id for the same reason - a stub that does not behave
+     * like the real service cannot catch this.
+     */
+    @Test
+    void returnsExactlyOneRequestIdHeaderEvenThoughBothApplicationsSetIt() throws Exception {
+        HttpResponse<String> response = get("/products", "dedupe-check-1");
+
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(forwardedRequestIds)
+                .as("the service must have seen it, so it echoes it and creates the duplicate")
+                .containsExactly("dedupe-check-1");
+        assertThat(response.headers().allValues("X-Request-Id"))
+                .as("DedupeResponseHeader should collapse these to one")
+                .containsExactly("dedupe-check-1");
     }
 
     @Test

@@ -21,6 +21,12 @@ spring:
               uri: ${SHOPFLOW_URI:http://localhost:8090}
               predicates:
                 - Path=/auth/**,/products/**,/orders/**
+              # No DedupeResponseHeader filter here, though it looks like the obvious fix for
+              # the duplicated X-Request-Id this route used to return. It does not work for
+              # that: the duplicate comes from two different layers. RequestCorrelationFilter
+              # writes to the raw HttpServletResponse, while the proxied headers arrive through
+              # the functional ServerResponse, and a route filter only sees its own. The fix
+              # lives in RequestCorrelationFilter instead.
 
   # The gateway proxies with Boot's RestClient.Builder (see restClientProxyExchange), so these
   # are the timeouts that apply to every forwarded call. Without them a slow upstream would
