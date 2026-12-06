@@ -106,16 +106,19 @@ jobs:
       # the probe cannot run at all - most likely because the deploy role is not allowed to
       # call it - the step stands aside and lets the real deploy report for itself.
       #
-      # Note the deliberate absence of -e: every failure here is handled explicitly.
+      # The probe's failure is captured with "|| probe_rc=$?" rather than by leaving -e out of
+      # the set line: GitHub invokes every run step as `bash -e {0}`, so -e is on no matter
+      # what this script sets, and a bare assignment from a failing command would abort the
+      # step before the handling below could run.
       - name: Check the instance is reachable through SSM
         run: |
           set -uo pipefail
 
+          probe_rc=0
           probe=$(aws ssm describe-instance-information \
             --filters "Key=InstanceIds,Values=$INSTANCE_ID" \
             --query "length(InstanceInformationList[?PingStatus=='Online'])" \
-            --output text 2>&1)
-          probe_rc=$?
+            --output text 2>&1) || probe_rc=$?
 
           if [ "$probe_rc" -ne 0 ]; then
             case "$probe" in
@@ -160,12 +163,25 @@ jobs:
             "kubectl rollout status deployment/\($s) --timeout=90s"
           ]}')
 
+          # Guarded for the same reason as the preflight: -e is on, so a bare assignment from
+          # a failing aws call would abort before the message below could explain it.
+          send_rc=0
           COMMAND_ID=$(aws ssm send-command \
             --instance-ids "$INSTANCE_ID" \
             --document-name "AWS-RunShellScript" \
             --comment "Deploy $SERVICE ${GITHUB_SHA::7}" \
             --parameters "$PARAMS" \
-            --query "Command.CommandId" --output text)
+            --query "Command.CommandId" --output text) || send_rc=$?
+
+          if [ "$send_rc" -ne 0 ] || [ -z "$COMMAND_ID" ]; then
+            echo "::error::Could not send the deploy command to $INSTANCE_ID (aws exit $send_rc). The AWS error is immediately above."
+            echo "An InvalidInstanceId error there means SSM cannot see the instance, even if EC2 shows it as running:"
+            echo "  - the SSM agent is not running on it      (sudo systemctl status amazon-ssm-agent)"
+            echo "  - its instance profile lacks AmazonSSMManagedInstanceCore"
+            echo "  - it has no route to the ssm, ssmmessages and ec2messages endpoints"
+            exit 1
+          fi
+
           echo "SSM command id: $COMMAND_ID"
 
           # The wait's exit code is kept rather than discarded with "|| true": a wait that
