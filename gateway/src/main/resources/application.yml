@@ -1,0 +1,63 @@
+server:
+  port: ${SERVER_PORT:8080}
+
+spring:
+  application:
+    name: shopflow-gateway
+
+  cloud:
+    gateway:
+      server:
+        webmvc:
+          # Explicit prefixes, not a /** catch-all: anything not listed here is a 404 from
+          # the gateway and never reaches the service. That keeps the exposed surface equal
+          # to the API the service actually documents.
+          #
+          # inventory-service is intentionally absent. It is an internal dependency that
+          # shopflow calls, not a public API, so publishing /stock/** at the edge would add
+          # attack surface with no caller asking for it.
+          routes:
+            - id: shopflow
+              uri: ${SHOPFLOW_URI:http://localhost:8090}
+              predicates:
+                - Path=/auth/**,/products/**,/orders/**
+
+  # The gateway proxies with Boot's RestClient.Builder (see restClientProxyExchange), so these
+  # are the timeouts that apply to every forwarded call. Without them a slow upstream would
+  # pin gateway threads until the container gave up.
+  #
+  # read-timeout is 10s because POST /orders is the slowest path: it can spend ~3.6s in the
+  # inventory retry budget (3 attempts, 1s read timeout each, 200ms apart) before it even
+  # touches the database.
+  #
+  # redirects: a gateway must not resolve a redirect on the caller's behalf - the Location
+  # belongs to the client, so pass the 3xx straight through.
+  http:
+    client:
+      connect-timeout: 2s
+      read-timeout: 10s
+      redirects: dont-follow
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+  metrics:
+    tags:
+      application: ${spring.application.name}
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
+
+logging:
+  structured:
+    ecs:
+      service:
+        name: ${spring.application.name}
+        version: ${APP_VERSION:unknown}
+        environment: ${DEPLOY_ENV:local}
+        node-name: ${HOSTNAME:unknown}
+  level:
+    root: INFO
+    com.shopflow: INFO

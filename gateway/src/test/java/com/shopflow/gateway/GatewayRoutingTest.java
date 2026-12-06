@@ -1,0 +1,144 @@
+package com.shopflow.gateway;
+
+import com.sun.net.httpserver.HttpServer;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * End-to-end: a real request goes through the real gateway to a real upstream.
+ * <p>
+ * The upstream is the JDK's own HttpServer rather than WireMock or a Testcontainer, so the
+ * test needs no extra dependency and no Docker, and it can record exactly which headers the
+ * gateway forwarded - which is the thing worth asserting.
+ */
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+class GatewayRoutingTest {
+
+    private static HttpServer upstream;
+
+    /** What the upstream actually received, in arrival order. */
+    private static final List<String> forwardedRequestIds = Collections.synchronizedList(new ArrayList<>());
+    private static final List<String> forwardedPaths = Collections.synchronizedList(new ArrayList<>());
+
+    /** Resolved by @Value rather than @LocalServerPort: the property name is stable across versions. */
+    @Value("${local.server.port}")
+    private int gatewayPort;
+
+    private final HttpClient client = HttpClient.newHttpClient();
+
+    @BeforeAll
+    static void startUpstream() throws IOException {
+        upstream = HttpServer.create(new InetSocketAddress(0), 0);
+        upstream.createContext("/", exchange -> {
+            forwardedRequestIds.add(String.valueOf(exchange.getRequestHeaders().getFirst("X-Request-Id")));
+            forwardedPaths.add(exchange.getRequestURI().getPath());
+
+            byte[] body = "{\"upstream\":\"reached\"}".getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, body.length);
+            try (OutputStream out = exchange.getResponseBody()) {
+                out.write(body);
+            }
+        });
+        upstream.start();
+    }
+
+    @AfterAll
+    static void stopUpstream() {
+        upstream.stop(0);
+    }
+
+    @DynamicPropertySource
+    static void pointRouteAtStub(DynamicPropertyRegistry registry) {
+        registry.add("SHOPFLOW_URI", () -> "http://localhost:" + upstream.getAddress().getPort());
+    }
+
+    @BeforeEach
+    void resetRecordings() {
+        forwardedRequestIds.clear();
+        forwardedPaths.clear();
+    }
+
+    @Test
+    void routesAMappedPathToTheServiceAndMintsATraceId() throws Exception {
+        HttpResponse<String> response = get("/products", null);
+
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(response.body()).contains("upstream");
+        assertThat(forwardedPaths).containsExactly("/products");
+
+        String echoed = response.headers().firstValue("X-Request-Id").orElseThrow();
+        assertThat(echoed).matches("[0-9a-f]{32}");
+        // The whole point: the id the caller sees is the id the service logged under.
+        assertThat(forwardedRequestIds).containsExactly(echoed);
+    }
+
+    @Test
+    void forwardsACallerSuppliedTraceIdUnchanged() throws Exception {
+        HttpResponse<String> response = get("/orders", "edge-7f3a.b21_9");
+
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(forwardedRequestIds).containsExactly("edge-7f3a.b21_9");
+        assertThat(response.headers().firstValue("X-Request-Id")).hasValue("edge-7f3a.b21_9");
+    }
+
+    @Test
+    void replacesAHostileTraceIdBeforeItReachesTheService() throws Exception {
+        HttpResponse<String> response = get("/products", "a".repeat(65));
+
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(forwardedRequestIds).hasSize(1);
+        assertThat(forwardedRequestIds.get(0))
+                .as("an over-long id must not be passed downstream")
+                .matches("[0-9a-f]{32}");
+    }
+
+    @Test
+    void doesNotProxyAnUnmappedPath() throws Exception {
+        HttpResponse<String> response = get("/internal/secret", null);
+
+        assertThat(response.statusCode()).isEqualTo(404);
+        assertThat(forwardedPaths)
+                .as("an unrouted path must never reach the service")
+                .isEmpty();
+    }
+
+    @Test
+    void servesItsOwnHealthWithoutProxyingIt() throws Exception {
+        HttpResponse<String> response = get("/actuator/health", null);
+
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(response.body()).contains("UP");
+        assertThat(forwardedPaths).isEmpty();
+    }
+
+    private HttpResponse<String> get(String path, String requestId) throws Exception {
+        HttpRequest.Builder request = HttpRequest.newBuilder()
+                .uri(URI.create("http://localhost:" + this.gatewayPort + path))
+                .GET();
+        if (requestId != null) {
+            request.header("X-Request-Id", requestId);
+        }
+        return this.client.send(request.build(), HttpResponse.BodyHandlers.ofString());
+    }
+}
