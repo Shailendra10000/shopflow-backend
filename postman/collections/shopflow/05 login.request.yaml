@@ -1,0 +1,41 @@
+$kind: http-request
+method: POST
+url: '{{baseUrl}}/auth/login'
+order: 5000
+headers:
+  - key: Content-Type
+    value: application/json
+body:
+  type: json
+  content: |-
+    {
+      "username": "{{testUsername}}",
+      "password": "{{testPassword}}"
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('login succeeds', function () {
+        pm.response.to.have.status(200);
+      });
+
+      // AuthController returns the raw token as the response body, not a JSON object,
+      // so this is response.text() rather than response.json().token. Worth knowing
+      // before writing a client against it.
+      const token = pm.response.text().trim();
+
+      pm.test('body is a three-part JWT', function () {
+        pm.expect(token.split('.')).to.have.lengthOf(3);
+      });
+
+      pm.test('the token carries a role claim and an expiry', function () {
+        const claims = JSON.parse(Buffer.from(token.split('.')[1], 'base64').toString('utf8'));
+        pm.expect(claims).to.have.property('role');
+        pm.expect(claims).to.have.property('exp');
+        // One hour, per JwtService. A token minted far into the future would mean the
+        // expiry was widened without anyone noticing.
+        pm.expect(claims.exp - claims.iat).to.be.at.most(3600);
+      });
+
+      pm.collectionVariables.set('token', token);

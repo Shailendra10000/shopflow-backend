@@ -1,0 +1,33 @@
+$kind: collection
+name: ShopFlow
+description: |-
+  Smoke and regression checks for the ShopFlow API.
+
+  The same collection runs against two targets, chosen by environment:
+
+    postman/environments/gateway.environment.yaml         the Spring Cloud Gateway, port 80
+    postman/environments/service direct.environment.yaml  the service itself, port 8080
+
+  Running it against both is how you tell a gateway problem from a service
+  problem: identical results mean the gateway is transparent, a difference
+  localises the fault to the edge.
+
+  Requests depend on each other in order - "list products" captures a product
+  id, "login" captures a token - so run the collection, not single requests,
+  unless you have already populated those variables.
+variables:
+  - key: baseUrl
+    value: 'http://localhost:8080'
+    description: Overridden by the environment file; this default is for a local run.
+  - key: testUsername
+    value: postman-smoke
+    description: Throwaway account created by this collection. Not a real user.
+  - key: testPassword
+    value: postman-smoke-pw
+    description: Not a secret - it only ever guards the throwaway account above.
+  - key: token
+    value: ''
+    description: Captured by "05 login" at runtime.
+  - key: productId
+    value: ''
+    description: Captured by "02 list products" at runtime.

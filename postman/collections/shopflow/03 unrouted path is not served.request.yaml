@@ -1,0 +1,24 @@
+$kind: http-request
+method: GET
+url: '{{baseUrl}}/internal/secret'
+order: 3000
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      // The guarantee is "this path is not exposed", which both targets honour but by
+      // different means:
+      //   gateway  -> 404, because only /auth, /products and /orders are routed and
+      //               the request never reaches the service at all
+      //   service  -> 401 or 403, because SecurityConfig ends in anyRequest().authenticated()
+      //
+      // Asserting the shared guarantee rather than one status code keeps this request
+      // meaningful against either target. A 200 here would mean something is serving a
+      // path nobody intended to publish.
+      pm.test('an unrouted path is refused, not served', function () {
+        pm.expect([401, 403, 404]).to.include(pm.response.code);
+      });
+
+      pm.test('no response body leaks a stack trace', function () {
+        pm.expect(pm.response.text()).to.not.include('java.lang');
+      });

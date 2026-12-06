@@ -1,0 +1,10 @@
+name: service direct
+values:
+  - key: baseUrl
+    value: 'http://3.17.69.212:8080'
+    enabled: true
+    type: default
+    description: >-
+      The service itself, bypassing the gateway. Reachable today because the security
+      group allows 8080. Worth closing once the gateway carries traffic - a front door
+      is not a front door while the side door is open.

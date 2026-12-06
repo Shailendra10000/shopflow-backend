@@ -1,0 +1,21 @@
+$kind: http-request
+method: GET
+url: '{{baseUrl}}/orders'
+order: 8000
+headers:
+  - key: Authorization
+    value: 'Bearer {{token}}'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      // GET /orders lists EVERY customer's orders and is restricted to ROLE_ADMIN. The
+      // token here belongs to a Customer, so being refused is the passing outcome.
+      // A 200 would mean one customer can read another's order history.
+      pm.test('a customer cannot list all orders', function () {
+        pm.expect([401, 403]).to.include(pm.response.code);
+      });
+
+      pm.test('no other customer data is returned', function () {
+        pm.expect(pm.response.text()).to.not.include('"items"');
+      });

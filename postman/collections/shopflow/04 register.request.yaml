@@ -1,0 +1,40 @@
+$kind: http-request
+method: POST
+url: '{{baseUrl}}/auth/register'
+order: 4000
+headers:
+  - key: Content-Type
+    value: application/json
+body:
+  type: json
+  content: |-
+    {
+      "username": "{{testUsername}}",
+      "password": "{{testPassword}}"
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      // 201 the first time, 409 on every later run because the username is taken.
+      // Both are correct, so the collection stays re-runnable without a cleanup step.
+      pm.test('registers, or reports the name already taken', function () {
+        pm.expect([201, 409]).to.include(pm.response.code);
+      });
+
+      if (pm.response.code === 201) {
+        pm.test('new user is a customer, not an admin', function () {
+          pm.expect(pm.response.json().role).to.eql('Customer');
+        });
+
+        pm.test('the password is never echoed back', function () {
+          pm.expect(pm.response.text()).to.not.include(pm.collectionVariables.get('testPassword'));
+        });
+      }
+
+      if (pm.response.code === 409) {
+        pm.test('the conflict is an RFC 9457 problem document', function () {
+          pm.expect(pm.response.json()).to.have.property('title');
+          pm.expect(pm.response.json()).to.have.property('status', 409);
+        });
+      }

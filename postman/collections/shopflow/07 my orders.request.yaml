@@ -1,0 +1,18 @@
+$kind: http-request
+method: GET
+url: '{{baseUrl}}/orders/my'
+order: 7000
+headers:
+  - key: Authorization
+    value: 'Bearer {{token}}'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('a customer can read their own orders', function () {
+        pm.response.to.have.status(200);
+      });
+
+      pm.test('returns an array', function () {
+        pm.expect(pm.response.json()).to.be.an('array');
+      });

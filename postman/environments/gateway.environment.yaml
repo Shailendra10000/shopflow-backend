@@ -1,0 +1,9 @@
+name: gateway
+values:
+  - key: baseUrl
+    value: 'http://3.17.69.212'
+    enabled: true
+    type: default
+    description: >-
+      The Spring Cloud Gateway, on port 80. Needs an inbound rule for port 80 in the
+      EC2 security group; without it this target is unreachable from outside the node.

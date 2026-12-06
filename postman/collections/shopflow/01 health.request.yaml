@@ -1,0 +1,17 @@
+$kind: http-request
+method: GET
+url: '{{baseUrl}}/actuator/health/readiness'
+order: 1000
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      // Whichever target is in front, this is the endpoint Kubernetes uses to decide
+      // whether to send it traffic. If this fails, nothing below is meaningful.
+      pm.test('readiness probe answers 200', function () {
+        pm.response.to.have.status(200);
+      });
+
+      pm.test('reports UP', function () {
+        pm.expect(pm.response.json().status).to.eql('UP');
+      });

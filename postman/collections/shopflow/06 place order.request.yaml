@@ -1,0 +1,58 @@
+$kind: http-request
+method: POST
+url: '{{baseUrl}}/orders'
+order: 6000
+headers:
+  - key: Content-Type
+    value: application/json
+  - key: Authorization
+    value: 'Bearer {{token}}'
+  - key: X-Request-Id
+    value: postman-smoke-order
+body:
+  type: json
+  content: |-
+    {
+      "items": [
+        {
+          "productId": {{productId}},
+          "quantity": 1
+        }
+      ]
+    }
+scripts:
+  - type: beforeRequest
+    language: text/javascript
+    code: |-
+      // Fail with the real reason rather than sending "productId": "" and getting a
+      // confusing 400 back.
+      if (!pm.collectionVariables.get('productId')) {
+        throw new Error('No productId captured - the catalogue is empty, so "02 list products" found nothing to order.');
+      }
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      // Asserted strictly as 201. A 409 here is a real failure, not an acceptable
+      // outcome to be waved through: it means products exist but their stock column is
+      // 0, so no order can ever succeed. Accepting 409 would bless that bug.
+      pm.test('order is created', function () {
+        if (pm.response.code === 409) {
+          const detail = pm.response.json().detail || '';
+          pm.expect.fail('409 Conflict: ' + detail +
+            ' -- if this says stock is 0, run: UPDATE products SET stock = 100 WHERE stock = 0;');
+        }
+        pm.response.to.have.status(201);
+      });
+
+      pm.test('the order echoes the item that was ordered', function () {
+        const order = pm.response.json();
+        pm.expect(order.id).to.be.a('number');
+        pm.expect(order.items).to.be.an('array').that.is.not.empty;
+        pm.expect(String(order.items[0].product.id)).to.eql(pm.collectionVariables.get('productId'));
+      });
+
+      pm.test('the unit price is snapshotted onto the order line', function () {
+        // OrderItem copies the price at purchase time, so a later price change cannot
+        // rewrite history. A null here would mean that snapshot stopped happening.
+        pm.expect(pm.response.json().items[0].unitPrice).to.be.a('number');
+      });
