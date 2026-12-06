@@ -1,20 +1,32 @@
 name: service direct
 values:
   - key: baseUrl
-    value: 'http://3.17.69.212:8080'
+    value: 'http://localhost:8080'
     enabled: true
     type: default
     description: >-
-      The service on the instance, bypassing both the ALB and the gateway. Useful for telling
-      a gateway fault from a service fault: run the collection against this and against the
-      gateway environment, and a difference localises the problem to the edge.
+      The service itself, bypassing both the ALB and the gateway. Run the collection against
+      this and against the gateway environment to tell a gateway fault from a service fault:
+      a difference localises the problem to the edge.
 
-      This stops working on purpose. Once the 8080 security-group rules are removed - the
+      Reached through a tunnel rather than the instance's address, for two reasons. The
+      instance's public IP changes every time EC2 restarts, so a URL containing it is wrong
+      again after the next stop. And once the 8080 security-group rules are removed - the
       point of putting a gateway in front - nothing outside the VPC can reach the instance
-      directly and this target will time out.
+      directly at all. The tunnel needs no firewall hole and keeps working through both.
 
-      After that, get the same comparison with a tunnel instead, which needs no firewall hole:
+      It is two hops, because kubectl only works on the server: the laptop has no credentials
+      for the cluster.
 
+        # 1. on the laptop - forwards laptop:8080 to the server's own localhost:8080
+        ssh -i "C:\Users\vkey\Documents\shopflow-key.pem" -L 8080:localhost:8080 ubuntu@<current-instance-ip>
+
+        # 2. in that same session, on the server - publishes the Service on its localhost:8080
         kubectl port-forward svc/shopflow 8080:8080
 
-      then set baseUrl to http://localhost:8080 for the run.
+      Leave both running, then use this environment. The same two-step pattern reaches any
+      in-cluster port, which is how Grafana is normally opened.
+
+      Get the current instance IP from the EC2 console, or:
+        aws ec2 describe-instances --instance-ids i-0cdc07fe8fd52cf82 --region us-east-2 \
+          --query "Reservations[].Instances[].PublicIpAddress" --output text
