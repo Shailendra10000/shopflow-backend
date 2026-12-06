@@ -1,0 +1,41 @@
+$kind: http-request
+method: POST
+url: '{{baseUrl}}/orders'
+order: 10000
+headers:
+  - key: Content-Type
+    value: application/json
+  - key: Authorization
+    value: 'Bearer {{token}}'
+  - key: Idempotency-Key
+    value: '{{idempotencyKey}}'
+    description: Deliberately the same key request 09 just used.
+body:
+  type: json
+  content: |-
+    {
+      "items": [
+        {
+          "productId": {{productId}},
+          "quantity": 1
+        }
+      ]
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      // This is what the endpoint could not do before: the same request, sent twice, used to
+      // return two different order ids and take stock twice.
+      pm.test('a retry is answered with 200, not a second 201', function () {
+        pm.response.to.have.status(200);
+      });
+
+      pm.test('the response says it is a replay', function () {
+        pm.expect(pm.response.headers.get('Idempotent-Replay')).to.eql('true');
+      });
+
+      pm.test('it is the SAME order, not a new one with the same shape', function () {
+        pm.expect(String(pm.response.json().id))
+                .to.eql(pm.collectionVariables.get('idempotentOrderId'));
+      });

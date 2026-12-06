@@ -46,6 +46,15 @@ public class Product {
         stock -= quantity;
     }
 
+    // The counterpart to decreaseStock: restocking. Kept here for the same reason - stock only
+    // changes through a method that validates the change, never through a bare setter.
+    public void increaseStock(int quantity) {
+        if (quantity <= 0) {
+            throw new IllegalArgumentException("Quantity must be positive");
+        }
+        stock += quantity;
+    }
+
     public int getId() {
         return id;
     }

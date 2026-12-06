@@ -41,14 +41,32 @@ public class OrderService {
         this.orderEventPublisher = orderEventPublisher;
     }
 
+    /**
+     * Creates an order and takes the stock for it, atomically.
+     * <p>
+     * Call this through {@link OrderPlacementService} rather than directly: when an
+     * idempotency key is given, the unique constraint on (user_id, idempotency_key) is what
+     * rejects a duplicate, and recovering from that rejection has to happen in a different
+     * transaction from the one it rolled back.
+     *
+     * @param idempotencyKey     null for a request that did not supply one
+     * @param requestFingerprint hash of the items, so a later replay can tell whether the key
+     *                           is being reused for the same request; null when the key is
+     */
     @Transactional   // NEW: order + stock changes commit together, or all roll back
-    public Order createOrder(List<OrderItemRequestDTO> itemRequests, String username) {
+    public Order createOrder(List<OrderItemRequestDTO> itemRequests,
+                             String username,
+                             String idempotencyKey,
+                             String requestFingerprint) {
         // The token was valid, so a missing user means our data is inconsistent -> 500 + logged.
         User user = userRepository.findByUsername(username)
                 .orElseThrow(() -> new IllegalStateException("Authenticated user not found: " + username));
 
         Order order = new Order();
         order.setUser(user);
+        if (idempotencyKey != null) {
+            order.markIdempotent(idempotencyKey, requestFingerprint);
+        }
 
         List<OrderItem> orderItems = new ArrayList<>();
         for (OrderItemRequestDTO itemRequest : itemRequests) {
@@ -73,6 +91,10 @@ public class OrderService {
 
         // CHANGED: saveAndFlush instead of save. It sends all pending SQL NOW (order insert +
         // product updates), so a @Version conflict is detected HERE, before we publish to Kafka.
+        //
+        // It is also what surfaces a duplicate idempotency key: the unique constraint fires on
+        // this flush as a DataIntegrityViolationException, so a retry never reaches the publish
+        // below and no second OrderPlaced event is produced for one order.
         Order saved = orderRepository.saveAndFlush(order);
 
         orderEventPublisher.orderPlaced(saved);

@@ -1,0 +1,45 @@
+$kind: http-request
+method: POST
+url: '{{baseUrl}}/orders'
+order: 9000
+headers:
+  - key: Content-Type
+    value: application/json
+  - key: Authorization
+    value: 'Bearer {{token}}'
+  - key: Idempotency-Key
+    value: '{{idempotencyKey}}'
+    description: Set by the pre-request script to a fresh value on every run.
+body:
+  type: json
+  content: |-
+    {
+      "items": [
+        {
+          "productId": {{productId}},
+          "quantity": 1
+        }
+      ]
+    }
+scripts:
+  - type: beforeRequest
+    language: text/javascript
+    code: |-
+      // A new key per run, so the collection stays re-runnable: a fixed key would be a replay
+      // of the previous run's order and this request would never exercise the create path.
+      //
+      // Reused by "10 ..." below, which sends the same key again - that is the actual test.
+      pm.collectionVariables.set('idempotencyKey', 'postman-idem-' + Date.now());
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('a new key creates the order', function () {
+        pm.response.to.have.status(201);
+      });
+
+      pm.test('no replay header on the first use of a key', function () {
+        pm.expect(pm.response.headers.get('Idempotent-Replay')).to.be.undefined;
+      });
+
+      // Kept so the retry below can prove it received the SAME order, not merely a 200.
+      pm.collectionVariables.set('idempotentOrderId', String(pm.response.json().id));

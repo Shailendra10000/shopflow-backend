@@ -6,6 +6,7 @@ import com.shopflow.dto.OrderResponseDto;
 import com.shopflow.dto.ProductResponseDTO;
 import com.shopflow.entity.Order;
 import com.shopflow.security.CurrentUser;
+import com.shopflow.service.OrderPlacementService;
 import com.shopflow.service.OrderService;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
@@ -19,17 +20,42 @@ import java.util.List;
 public class OrderController {
 
     private final OrderService orderService;
+    private final OrderPlacementService orderPlacementService;
 
-    public OrderController(OrderService orderService) {
+    public OrderController(OrderService orderService, OrderPlacementService orderPlacementService) {
         this.orderService = orderService;
+        this.orderPlacementService = orderPlacementService;
     }
 
+    /**
+     * Placing an order is safe to retry when the caller sends an {@code Idempotency-Key}: the
+     * same key returns the same order instead of creating a second one.
+     * <p>
+     * The header is optional, so existing callers are unaffected - but any client that retries,
+     * including a user double-clicking, should send one. A UUID per checkout attempt, kept
+     * across retries of that attempt, is the usual choice.
+     * <p>
+     * {@code 201 Created} means the order was placed now. {@code 200 OK} with
+     * {@code Idempotent-Replay: true} means this key had already placed it, and the body is
+     * that original order. Clients that only check for 2xx need no changes.
+     */
     @PostMapping("/orders")
     public ResponseEntity<OrderResponseDto> createOrder(
             @Valid @RequestBody OrderRequestDto request,
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
             Authentication authentication) {
-        Order order = orderService.createOrder(request.getItems(), authentication.getName());
-        return ResponseEntity.status(HttpStatus.CREATED).body(toResponseDto(order));
+
+        OrderPlacementService.Placement placement =
+                orderPlacementService.place(request.getItems(), authentication.getName(), idempotencyKey);
+
+        OrderResponseDto body = toResponseDto(placement.order());
+
+        if (placement.replayed()) {
+            return ResponseEntity.ok()
+                    .header("Idempotent-Replay", "true")
+                    .body(body);
+        }
+        return ResponseEntity.status(HttpStatus.CREATED).body(body);
     }
 
     @GetMapping("/orders")

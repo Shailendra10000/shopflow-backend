@@ -28,4 +28,15 @@ public interface OrderRepository extends JpaRepository<Order, Integer> {
       @Query("SELECT DISTINCT o FROM Order o LEFT JOIN FETCH o.orderItems oi LEFT JOIN FETCH oi.product " +
               "WHERE o.id = :id")
       Optional<Order> findByIdWithProducts(@Param("id") Integer id);
+
+      // NEW: the replay lookup for an Idempotency-Key. Matched on the key AND the owner,
+      // mirroring the unique constraint on the entity: a key belongs to one customer, so one
+      // customer's key must never find another's order.
+      //
+      // Fetches the items because the response body needs them, and the caller reads this
+      // outside any transaction of its own.
+      @Query("SELECT DISTINCT o FROM Order o LEFT JOIN FETCH o.orderItems oi LEFT JOIN FETCH oi.product " +
+              "WHERE o.user.username = :username AND o.idempotencyKey = :key")
+      Optional<Order> findByUsernameAndIdempotencyKey(@Param("username") String username,
+                                                      @Param("key") String key);
 }

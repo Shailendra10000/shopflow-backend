@@ -92,7 +92,7 @@ src/main/java/com/shopflow/
 | `GET` | `/products/{id}` | public | `200`, or `404` |
 | `POST` | `/products` | `ADMIN` | `201` + created product |
 | `DELETE` | `/products/{id}` | `ADMIN` | `204`, or `404` |
-| `POST` | `/orders` | authenticated | `201` + `OrderResponseDto` |
+| `POST` | `/orders` | authenticated | `201`, or `200` + `Idempotent-Replay: true` on a retry |
 | `GET` | `/orders` | `ADMIN` | `200` + all orders |
 | `GET` | `/orders/my` | authenticated | `200` + caller's orders |
 | `GET` | `/orders/{id}` | authenticated | `200` if owner or admin, else `404` |
@@ -161,6 +161,35 @@ for the last unit produce a `409`, not an oversold product with an event already
 
 Finally `OrderEventPublisher` sends an `OrderPlacedEvent` (keyed by order id) to the
 `order-placed` topic and logs the resulting partition and offset from the async callback.
+
+### Retrying an order safely
+
+`POST /orders` accepts an optional `Idempotency-Key` header. Send the same key again and you
+get the original order back — `200` with `Idempotent-Replay: true` — instead of a second one.
+
+```bash
+KEY=$(uuidgen)
+curl -X POST localhost:8080/orders -H "Authorization: Bearer $TOKEN" \
+  -H "Idempotency-Key: $KEY" -H 'Content-Type: application/json' \
+  -d '{"items":[{"productId":1,"quantity":1}]}'      # 201
+curl -X POST ... -H "Idempotency-Key: $KEY" ...       # 200, same order id, stock unchanged
+```
+
+Four things make it actually safe rather than approximately safe:
+
+- **A unique constraint on `(user_id, idempotency_key)`, not a lookup in Java.** Two concurrent
+  retries both pass a "does this key exist?" read, so the database has to be what refuses the
+  second insert. `OrderPlacementService` catches the violation and returns the winner's order.
+- **Scoped to the user.** A constraint on the key alone would let one customer replay another's
+  key and be handed their order.
+- **A fingerprint of the items.** Reusing a key for a *different* order is a client bug, so it
+  gets `409` rather than a plausible-looking success. The fingerprint is over sorted
+  `productId:quantity` pairs, so re-ordering the items in the body is still the same request.
+- **The key is optional.** No existing caller breaks; clients opt in. Orders placed without one
+  store `NULL`, and Postgres permits any number of NULLs in a unique index.
+
+A malformed key is rejected with `400` rather than ignored — a client that sent a bad key and
+got a `201` would believe its retries were being deduplicated when they were not.
 
 ---
 
@@ -352,6 +381,14 @@ Honest list of what a reviewer would flag:
 - **Triple parsing.** `isTokenValid`, `extractUsername`, and `extractRole` each run a full
   signature verification; one parse returning `Claims` would do.
 - **Role casing is inconsistent** — `"Customer"` vs `"ADMIN"` (see *Creating an admin*).
+- **The `OrderPlaced` event is published before the transaction commits.** `createOrder` calls
+  `orderEventPublisher.orderPlaced(saved)` while still inside `@Transactional`, so the send is
+  enqueued before the commit. If the commit then fails, an event announces an order that does
+  not exist; if the send fails, the callback only logs it and the order commits anyway, so the
+  event is lost. The event is currently at-most-once *and* possibly-phantom. The cheap fix is a
+  `@TransactionalEventListener(phase = AFTER_COMMIT)`, which removes phantom events; the proper
+  one is a transactional outbox. Consumers should be idempotent regardless, since Kafka is
+  at-least-once.
 - **MDC does not reach other threads.** `OrderEventPublisher`'s Kafka callback runs on a
   producer thread, so its success/failure lines carry no `trace.id` — exactly the lines you
   would want to correlate. Fix is to capture `MDC.getCopyOfContextMap()` before `send()` and

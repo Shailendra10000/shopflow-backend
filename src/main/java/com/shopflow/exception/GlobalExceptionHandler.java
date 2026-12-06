@@ -67,6 +67,26 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
         return pd;
     }
 
+    // 409: one Idempotency-Key, two different orders. Logged at warn because it means a
+    // client is generating keys wrongly, which makes its retries unsafe.
+    @ExceptionHandler(IdempotencyKeyReusedException.class)
+    public ProblemDetail handleIdempotencyKeyReused(IdempotencyKeyReusedException ex) {
+        log.warn("Idempotency key reused for a different request: {}", ex.getMessage());
+        ProblemDetail pd = ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT,
+                "This Idempotency-Key was already used for a different order. "
+                        + "Use a new key for a new order, and reuse a key only when retrying the same one.");
+        pd.setTitle("Idempotency key reused");
+        return pd;
+    }
+
+    // ---------- 400: the request is malformed in a way @Valid cannot see ----------
+    @ExceptionHandler(InvalidIdempotencyKeyException.class)
+    public ProblemDetail handleInvalidIdempotencyKey(InvalidIdempotencyKeyException ex) {
+        ProblemDetail pd = ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST, ex.getMessage());
+        pd.setTitle("Invalid Idempotency-Key");
+        return pd;
+    }
+
     // The database refused (e.g. two registrations of the same name at the same instant).
     // Log the real cause; never send SQL details to the client.
     @ExceptionHandler(DataIntegrityViolationException.class)

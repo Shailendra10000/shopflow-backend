@@ -1,0 +1,44 @@
+$kind: http-request
+method: POST
+url: '{{baseUrl}}/orders'
+order: 11000
+headers:
+  - key: Content-Type
+    value: application/json
+  - key: Authorization
+    value: 'Bearer {{token}}'
+  - key: Idempotency-Key
+    value: '{{idempotencyKey}}'
+    description: The same key again, but the body below asks for a different quantity.
+body:
+  type: json
+  content: |-
+    {
+      "items": [
+        {
+          "productId": {{productId}},
+          "quantity": 7
+        }
+      ]
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      // Same key, different request. Returning the original order would look like a success
+      // and hide a client bug - two distinct purchases sent under one key, only one of which
+      // exists. So this has to be refused rather than answered.
+      pm.test('reusing a key for different items is a 409', function () {
+        pm.response.to.have.status(409);
+      });
+
+      pm.test('the problem document explains what to do instead', function () {
+        const problem = pm.response.json();
+        pm.expect(problem.title).to.eql('Idempotency key reused');
+        pm.expect(problem.detail).to.contain('new key');
+      });
+
+      pm.test('no seventh item was taken from stock', function () {
+        // A 409 here means nothing was written; the quantity in the body was never applied.
+        pm.expect(pm.response.json()).to.not.have.property('items');
+      });

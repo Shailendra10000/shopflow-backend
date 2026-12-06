@@ -28,6 +28,12 @@ variables:
   - key: token
     value: ''
     description: Captured by "05 login" at runtime.
+  - key: idempotencyKey
+    value: ''
+    description: Set per run by "09 ..."; reused by 10 and 11 to prove a retry is recognised.
+  - key: idempotentOrderId
+    value: ''
+    description: Captured by "09 ..." so the retry can prove it got the same order back.
   - key: productId
     value: ''
     description: Captured by "02 list products" at runtime.
