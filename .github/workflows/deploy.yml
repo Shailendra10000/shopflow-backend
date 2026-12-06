@@ -17,6 +17,7 @@ concurrency:
 
 env:
   SERVICE: shopflow
+  GATEWAY: shopflow-gateway
   ROLE_ARN: arn:aws:iam::944870884752:role/shopflow-github-deploy
   AWS_REGION: us-east-2
   ECR_REGISTRY: 944870884752.dkr.ecr.us-east-2.amazonaws.com
@@ -92,13 +93,63 @@ jobs:
       - name: Log in to ECR
         uses: aws-actions/amazon-ecr-login@v2
 
-      - name: Build and push image
+      # Both applications, each from its own Dockerfile but the same build context (the gateway's
+      # Dockerfile reaches for the Maven wrapper at the repository root).
+      #
+      # Adding the gateway must not be able to stop the service shipping. The one gateway
+      # failure that is expected rather than exceptional - its ECR repository not existing yet -
+      # is therefore a warning that skips the gateway and lets the service deploy proceed.
+      # A gateway build that actually breaks is still fatal.
+      - name: Build and push images
+        id: images
         run: |
-          set -euo pipefail
-          IMAGE=$ECR_REGISTRY/$SERVICE
-          docker build -t "$IMAGE:$GITHUB_SHA" -t "$IMAGE:latest" .
-          docker push "$IMAGE:$GITHUB_SHA"
-          docker push "$IMAGE:latest"
+          set -uo pipefail
+
+          # $1 repository, $2 dockerfile.
+          # 0 = pushed, 2 = the ECR repository does not exist, 1 = anything else.
+          build_and_push() {
+            repo="$1"; dockerfile="$2"
+            img="$ECR_REGISTRY/$repo"
+
+            docker build -f "$dockerfile" -t "$img:$GITHUB_SHA" -t "$img:latest" . || return 1
+
+            push_rc=0
+            docker push "$img:$GITHUB_SHA" >/tmp/push-"$repo".log 2>&1 || push_rc=$?
+            cat /tmp/push-"$repo".log
+            if [ "$push_rc" -ne 0 ]; then
+              grep -qiE "does not exist|name unknown" /tmp/push-"$repo".log && return 2
+              return 1
+            fi
+
+            docker push "$img:latest" || return 1
+            return 0
+          }
+
+          # Guarded with "|| rc=$?" because GitHub runs this step as `bash -e`, so a bare call
+          # to a function that returns non-zero would abort before the case below.
+          rc=0
+          build_and_push "$SERVICE" Dockerfile || rc=$?
+          case "$rc" in
+            0) ;;
+            2) echo "::error::ECR repository '$SERVICE' does not exist. Create it once:"
+               echo "    aws ecr create-repository --repository-name $SERVICE --region $AWS_REGION"
+               exit 1 ;;
+            *) echo "::error::Building or pushing the $SERVICE image failed."; exit 1 ;;
+          esac
+
+          gateway_pushed=false
+          rc=0
+          build_and_push "$GATEWAY" gateway/Dockerfile || rc=$?
+          case "$rc" in
+            0) gateway_pushed=true ;;
+            2) echo "::warning::ECR repository '$GATEWAY' does not exist, so the gateway image was not pushed."
+               echo "Create it once, then re-run this workflow:"
+               echo "    aws ecr create-repository --repository-name $GATEWAY --region $AWS_REGION"
+               echo "The $SERVICE deploy below is unaffected." ;;
+            *) echo "::error::Building the $GATEWAY image failed."; exit 1 ;;
+          esac
+
+          echo "gateway_pushed=$gateway_pushed" >> "$GITHUB_OUTPUT"
 
       # An instance SSM cannot see produces a confusing failure in the step after this one, so
       # it is worth finding out early. But this is a DIAGNOSTIC, and a diagnostic must never be
@@ -153,62 +204,102 @@ jobs:
           echo "SSM reports $INSTANCE_ID Online."
 
       - name: Deploy to Kubernetes via SSM
+        env:
+          GATEWAY_PUSHED: ${{ steps.images.outputs.gateway_pushed }}
         run: |
-          set -euo pipefail
+          set -uo pipefail
 
-          PARAMS=$(jq -n --arg s "$SERVICE" --arg img "$ECR_REGISTRY/$SERVICE:$GITHUB_SHA" '{commands: [
-            "set -e",
-            "export KUBECONFIG=/etc/rancher/k3s/k3s.yaml",
-            "kubectl set image deployment/\($s) \($s)=\($img)",
-            "kubectl rollout status deployment/\($s) --timeout=180s"
-          ]}')
+          # Rolls one Deployment. $1 name, $2 image, $3 rollout timeout, $4 whether a missing
+          # Deployment is fatal.
+          #
+          # The remote script checks the Deployment exists before touching it, because
+          # "kubectl set image" on a missing one is an error that reads like a broken deploy
+          # rather than "you have not applied the manifest yet". It prints a marker instead and
+          # exits 0; this side decides whether that is a failure.
+          deploy_app() {
+            name="$1"; image="$2"; timeout="$3"; required="$4"
 
-          # Guarded for the same reason as the preflight: -e is on, so a bare assignment from
-          # a failing aws call would abort before the message below could explain it.
-          send_rc=0
-          COMMAND_ID=$(aws ssm send-command \
-            --instance-ids "$INSTANCE_ID" \
-            --document-name "AWS-RunShellScript" \
-            --comment "Deploy $SERVICE ${GITHUB_SHA::7}" \
-            --parameters "$PARAMS" \
-            --query "Command.CommandId" --output text) || send_rc=$?
+            params=$(jq -n --arg n "$name" --arg img "$image" --arg t "$timeout" '{commands: [
+              "set -e",
+              "export KUBECONFIG=/etc/rancher/k3s/k3s.yaml",
+              "if ! kubectl get deploy \($n) >/dev/null 2>&1; then echo NO_SUCH_DEPLOYMENT; exit 0; fi",
+              "kubectl set image deployment/\($n) \($n)=\($img)",
+              "kubectl rollout status deployment/\($n) --timeout=\($t)"
+            ]}')
 
-          if [ "$send_rc" -ne 0 ] || [ -z "$COMMAND_ID" ]; then
-            echo "::error::Could not send the deploy command to $INSTANCE_ID (aws exit $send_rc). The AWS error is immediately above."
-            echo "An InvalidInstanceId error there means SSM cannot see the instance, even if EC2 shows it as running:"
-            echo "  - the SSM agent is not running on it      (sudo systemctl status amazon-ssm-agent)"
-            echo "  - its instance profile lacks AmazonSSMManagedInstanceCore"
-            echo "  - it has no route to the ssm, ssmmessages and ec2messages endpoints"
-            exit 1
+            send_rc=0
+            cid=$(aws ssm send-command \
+              --instance-ids "$INSTANCE_ID" \
+              --document-name "AWS-RunShellScript" \
+              --comment "Deploy $name ${GITHUB_SHA::7}" \
+              --parameters "$params" \
+              --query "Command.CommandId" --output text) || send_rc=$?
+
+            if [ "$send_rc" -ne 0 ] || [ -z "$cid" ]; then
+              echo "::error::[$name] could not send the deploy command to $INSTANCE_ID (aws exit $send_rc). The AWS error is immediately above."
+              echo "An InvalidInstanceId error there means SSM cannot see the instance, even if EC2 shows it as running:"
+              echo "  - the SSM agent is not running on it      (sudo systemctl status amazon-ssm-agent)"
+              echo "  - its instance profile lacks AmazonSSMManagedInstanceCore"
+              echo "  - it has no route to the ssm, ssmmessages and ec2messages endpoints"
+              return 1
+            fi
+            echo "[$name] SSM command id: $cid"
+
+            # The wait's exit code is kept rather than discarded with "|| true": a wait that
+            # fails is itself the diagnosis. Execution continues only so the invocation detail
+            # below can be printed first.
+            wait_rc=0
+            aws ssm wait command-executed --command-id "$cid" --instance-id "$INSTANCE_ID" || wait_rc=$?
+
+            invocation=$(aws ssm get-command-invocation \
+              --command-id "$cid" --instance-id "$INSTANCE_ID" --output json) || return 1
+            status=$(jq -r '.Status' <<<"$invocation")
+            details=$(jq -r '.StatusDetails' <<<"$invocation")
+            remote_out=$(jq -r '.StandardOutputContent' <<<"$invocation")
+
+            echo "[$name] --- remote stdout ---"
+            printf '%s\n' "$remote_out"
+            echo "[$name] --- remote stderr ---"
+            jq -r '.StandardErrorContent' <<<"$invocation"
+            echo "[$name] ---------------------"
+
+            if [ "$wait_rc" -ne 0 ]; then
+              echo "::error::[$name] aws ssm wait exited $wait_rc - the command did not complete inside the wait window."
+            fi
+
+            case "$remote_out" in
+              *NO_SUCH_DEPLOYMENT*)
+                if [ "$required" = "true" ]; then
+                  echo "::error::[$name] the cluster has no Deployment called $name. Apply k8s/$name-deployment.yaml - see k8s/README.md."
+                  return 1
+                fi
+                echo "::warning::[$name] image pushed, but the cluster has no Deployment called $name, so nothing was rolled out."
+                echo "Apply k8s/gateway-deployment.yaml and k8s/gateway-service.yaml once - see k8s/README.md."
+                return 0
+                ;;
+            esac
+
+            if [ "$status" != "Success" ]; then
+              echo "::error::[$name] deploy failed with status $status ($details). The remote output above is from kubectl on the k3s node."
+              return 1
+            fi
+
+            echo "[$name] rolled out ${GITHUB_SHA::7}."
+            return 0
+          }
+
+          # The service is required; its rollout timeout must exceed the 120s startupProbe
+          # budget in k8s/shopflow-deployment.yaml, or a pod that is still legitimately
+          # starting is reported as a failed deploy.
+          overall=0
+          deploy_app "$SERVICE" "$ECR_REGISTRY/$SERVICE:$GITHUB_SHA" 180s true || overall=1
+
+          # The gateway is optional for as long as its manifest has not been applied. 120s
+          # matches its shorter 60s startupProbe budget - it has no database to initialise.
+          if [ "${GATEWAY_PUSHED:-false}" = "true" ]; then
+            deploy_app "$GATEWAY" "$ECR_REGISTRY/$GATEWAY:$GITHUB_SHA" 120s false || overall=1
+          else
+            echo "::warning::[$GATEWAY] no image was pushed, so there is nothing to roll out."
           fi
 
-          echo "SSM command id: $COMMAND_ID"
-
-          # The wait's exit code is kept rather than discarded with "|| true": a wait that
-          # fails is itself the diagnosis (the command never finished, or was cancelled).
-          # Execution continues only so the invocation detail below can be printed first.
-          wait_rc=0
-          aws ssm wait command-executed \
-            --command-id "$COMMAND_ID" --instance-id "$INSTANCE_ID" || wait_rc=$?
-
-          invocation=$(aws ssm get-command-invocation \
-            --command-id "$COMMAND_ID" --instance-id "$INSTANCE_ID" --output json)
-          status=$(jq -r '.Status' <<<"$invocation")
-          details=$(jq -r '.StatusDetails' <<<"$invocation")
-
-          echo "--- remote stdout ---"
-          jq -r '.StandardOutputContent' <<<"$invocation"
-          echo "--- remote stderr ---"
-          jq -r '.StandardErrorContent' <<<"$invocation"
-          echo "---------------------"
-
-          if [ "$wait_rc" -ne 0 ]; then
-            echo "::error::aws ssm wait exited $wait_rc - the command did not complete inside the wait window."
-          fi
-
-          if [ "$status" != "Success" ]; then
-            echo "::error::Deploy failed with status $status ($details). The remote output above is from kubectl on the k3s node."
-            exit 1
-          fi
-
-          echo "Rolled out $SERVICE at ${GITHUB_SHA::7}."
+          exit "$overall"

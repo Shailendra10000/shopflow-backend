@@ -68,20 +68,33 @@ sudo k3s kubectl apply -f k8s/gateway-service.yaml
 sudo k3s kubectl get pods,svc
 ```
 
-## Not deployable yet: the gateway image does not exist
+## One manual step before the gateway can run
 
-`gateway-deployment.yaml` points at
-`944870884752.dkr.ecr.us-east-2.amazonaws.com/shopflow-gateway:latest`, and nothing creates
-it. Applying the file now gives an `ImagePullBackOff`. Two things are missing:
+The workflow now builds and rolls **both** applications, so the only thing missing is the ECR
+repository for the gateway image. Create it once:
 
-1. an ECR repository named `shopflow-gateway`
-   ```bash
-   aws ecr create-repository --repository-name shopflow-gateway --region us-east-2
-   ```
-2. a build-and-push step in `.github/workflows/deploy.yml` for `gateway/Dockerfile`, plus a
-   `kubectl set image deployment/shopflow-gateway shopflow-gateway=…` in the SSM command
+```bash
+aws ecr create-repository --repository-name shopflow-gateway --region us-east-2
+```
 
-Until both exist, build and load it by hand on the node, or leave the gateway unapplied.
+Until it exists the pipeline prints a warning, skips the gateway, and deploys the service as
+usual — adding the gateway was not allowed to put the service's releases at risk. Applying
+`gateway-deployment.yaml` before the first image is pushed gives an `ImagePullBackOff`, so the
+order that avoids any red state is:
+
+1. create the ECR repository
+2. let a workflow run push the gateway image (it will warn that no Deployment exists yet)
+3. apply `gateway-deployment.yaml` and `gateway-service.yaml`
+4. the next run rolls it like the service
+
+Steps 2 and 3 can be done in either order; this one just never shows a failing pod.
+
+### How the pipeline treats a missing Deployment
+
+Both rollouts check the Deployment exists before touching it, because `kubectl set image` on a
+missing one produces an error that reads like a broken release rather than "the manifest has
+not been applied". A missing `shopflow` is fatal; a missing `shopflow-gateway` is a warning,
+for exactly as long as it takes to do step 3.
 
 ## Image tags and re-applying
 
