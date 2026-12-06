@@ -3,6 +3,8 @@ package com.shopflow.client;
 import com.shopflow.exception.InventoryUnavailableException;
 import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
 import io.github.resilience4j.retry.annotation.Retry;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
@@ -13,6 +15,8 @@ import java.util.Map;
 
 @Component
 public class InventoryClient {
+
+    private static final Logger log = LoggerFactory.getLogger(InventoryClient.class);
 
     private final RestClient restClient;
 
@@ -30,7 +34,7 @@ public class InventoryClient {
     @Retry(name = "inventory", fallbackMethod = "stockFallback")
     @CircuitBreaker(name = "inventory")
     public int getStock(int productId) {
-        System.out.println("calling stock service for product " + productId);
+        log.debug("Checking inventory for product {}", productId);
         Map<?, ?> body = restClient.get()
                 .uri("/stock/{id}", productId)
                 .retrieve()
@@ -42,7 +46,10 @@ public class InventoryClient {
     // Same parameters as getStock, plus the exception.
     // Runs when retries are used up, or when the circuit is open.
     private int stockFallback(int productId, Throwable cause) {
-        System.out.println("fallback for product " + productId + ": " + cause.getClass().getSimpleName());
+        // The cause type is the operationally useful part: ResourceAccessException means the
+        // service is slow or down, CallNotPermittedException means the breaker is already open.
+        log.warn("Inventory stock check failed for product {}: {}",
+                productId, cause.getClass().getSimpleName());
         throw new InventoryUnavailableException("Inventory service is unavailable", cause);
     }
 }

@@ -5,6 +5,9 @@ import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.core.context.SecurityContextHolder;
@@ -17,7 +20,11 @@ import java.util.List;
 @Component
 public class JwtAuthFilter extends OncePerRequestFilter {
 
-    private JwtService jwtService;
+    private static final Logger log = LoggerFactory.getLogger(JwtAuthFilter.class);
+
+    private static final String BEARER_PREFIX = "Bearer ";
+
+    private final JwtService jwtService;
 
     public JwtAuthFilter(JwtService jwtService) {
         this.jwtService = jwtService;
@@ -30,13 +37,12 @@ public class JwtAuthFilter extends OncePerRequestFilter {
 
         String authHeader = request.getHeader("Authorization");
 
-        if (authHeader != null && authHeader.startsWith("Bearer ")) {
-            String token = authHeader.substring(7);
+        if (authHeader != null && authHeader.startsWith(BEARER_PREFIX)) {
+            String token = authHeader.substring(BEARER_PREFIX.length());
 
             if (jwtService.isTokenValid(token)) {
                 String username = jwtService.extractUsername(token);
                 String role = jwtService.extractRole(token);
-                System.out.println("DEBUG ROLE: " + role);
 
                 UsernamePasswordAuthenticationToken authToken =
                         new UsernamePasswordAuthenticationToken(
@@ -46,6 +52,15 @@ public class JwtAuthFilter extends OncePerRequestFilter {
                         );
 
                 SecurityContextHolder.getContext().setAuthentication(authToken);
+
+                // Attributes every remaining log line of this request to the caller.
+                // RequestCorrelationFilter owns the cleanup, in its finally block.
+                MDC.put(RequestCorrelationFilter.USER_NAME, username);
+                log.debug("Authenticated caller with role {}", role);
+            } else {
+                // Never log the token: it is a bearer credential, and a log pipeline is a
+                // wider audience than a database.
+                log.debug("Ignored a malformed or expired bearer token");
             }
         }
 

@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<!--
+  This file MUST be named logback-spring.xml, not logback.xml.
+
+  StructuredLogEncoder reads the Spring Environment out of the Logback context, and only
+  Boot's SpringBootJoranConfigurator - which is what handles the "-spring" variant - puts it
+  there. Renaming this file to logback.xml fails startup with:
+      Unable to find Spring Environment in logger context
+  The <springProfile> element below depends on the same machinery.
+-->
+<configuration>
+
+    <!-- Boot's conversion rules, CONSOLE_LOG_PATTERN/CHARSET and noisy-third-party levels. -->
+    <include resource="org/springframework/boot/logging/logback/defaults.xml"/>
+
+    <!--
+      Elastic Common Schema 8.11. No extra dependency: Boot has shipped structured logging
+      since 3.4, so logstash-logback-encoder is not needed.
+
+      MDC entries and SLF4J key-value pairs are emitted automatically, and the ECS formatter
+      NESTS dotted keys - so the MDC key "trace.id" lands as {"trace":{"id":"..."}}, a real
+      ECS field rather than an ad-hoc flat one. That is why RequestCorrelationFilter uses
+      dotted ECS names as MDC keys.
+    -->
+    <appender name="JSON" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder class="org.springframework.boot.logging.logback.StructuredLogEncoder">
+            <format>ecs</format>
+            <charset>${CONSOLE_LOG_CHARSET}</charset>
+        </encoder>
+    </appender>
+
+    <!-- Human-readable, for a developer's terminal. -->
+    <appender name="PLAIN" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder>
+            <pattern>${CONSOLE_LOG_PATTERN}</pattern>
+            <charset>${CONSOLE_LOG_CHARSET}</charset>
+        </encoder>
+    </appender>
+
+    <!--
+      JSON is the DEFAULT, deliberately: a container has to emit machine-readable logs
+      without anyone remembering to set a flag, and the deploy pipeline sets no profile.
+      Plain text is the exception, opted into by a developer who is sitting in front of the
+      terminal:  SPRING_PROFILES_ACTIVE=local
+
+      stdout only, no file appender - 12-factor, and in k8s the kubelet owns rotation.
+      Root level stays overridable at runtime with logging.level.root, which Boot applies
+      after this file is read.
+    -->
+    <springProfile name="local | dev">
+        <root level="INFO">
+            <appender-ref ref="PLAIN"/>
+        </root>
+    </springProfile>
+
+    <springProfile name="!local &amp; !dev">
+        <root level="INFO">
+            <appender-ref ref="JSON"/>
+        </root>
+    </springProfile>
+
+</configuration>

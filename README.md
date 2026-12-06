@@ -24,6 +24,7 @@ as the step that introduced it.
 | Messaging | Spring for Apache Kafka (`spring-boot-starter-kafka`) |
 | Validation | Jakarta Bean Validation (`spring-boot-starter-validation`) |
 | Observability | Spring Boot Actuator + Micrometer → Prometheus |
+| Logging | Logback + Boot's native structured logging → ECS JSON (no extra dependency) |
 | JSON | Jackson 3 (`tools.jackson.databind`, the Boot 4 default) |
 | Container / CI | Multi-stage Dockerfile, GitHub Actions → AWS ECR → k3s on EC2 |
 
@@ -61,7 +62,8 @@ src/main/java/com/shopflow/
 ├── ShopflowDemoApplication.java
 ├── config/
 │   ├── SecurityConfig.java          filter chain, URL rules, CORS, BCrypt bean
-│   ├── JwtAuthFilter.java           Bearer header ─▶ SecurityContext
+│   ├── JwtAuthFilter.java           Bearer header ─▶ SecurityContext (+ user.name in MDC)
+│   ├── RequestCorrelationFilter.java  trace id in MDC + one access-log line per request
 │   └── CircuitBreakerLogging.java   logs every breaker state transition
 ├── controller/   AuthController, ProductController, OrderController
 ├── service/      UserService, ProductService, OrderService, JwtService,
@@ -181,6 +183,64 @@ so Spring's own errors (unknown URL, wrong method, unparseable JSON) also come b
 
 ---
 
+## Logging
+
+Logs are **Elastic Common Schema 8.11 JSON on stdout**, produced by Boot's built-in
+structured logging — no `logstash-logback-encoder` dependency. Appenders live in
+`src/main/resources/logback-spring.xml`.
+
+```json
+{"@timestamp":"2026-12-06T03:57:25.488Z","log":{"level":"INFO","logger":"com.shopflow.config.RequestCorrelationFilter"},
+ "process":{"pid":23468,"thread":{"name":"main"}},
+ "service":{"name":"shopflow-demo","version":"unknown","environment":"local","node":{"name":"unknown"}},
+ "message":"POST /orders -> 409 in 37ms","user":{"name":"alice"},
+ "trace":{"id":"4f1c2e8a9b7d4e6f8a1c3b5d7e9f0a2c"},"url":{"path":"/orders"},
+ "http":{"request":{"method":"POST"},"response":{"status_code":409}},
+ "shopflow":{"duration_ms":37},"ecs":{"version":"8.11"}}
+```
+
+**JSON is the default.** A container has to emit machine-readable logs without anyone
+remembering to set a flag, and the deploy pipeline sets no profile. For a readable terminal
+during development, opt out:
+
+```bash
+SPRING_PROFILES_ACTIVE=local ./mvnw spring-boot:run
+# 2026-12-05T22:57:42.248-05:00  INFO 20884 --- [shopflow-demo] [main] c.s.config.RequestCorrelationFilter : POST /orders -> 409 in 37ms
+```
+
+### Correlation
+
+`RequestCorrelationFilter` runs at `HIGHEST_PRECEDENCE`, outside Spring Security's chain
+(order −100), so even a request rejected by authentication gets a trace id. It puts
+`trace.id`, `http.request.method` and `url.path` into the MDC; `JwtAuthFilter` adds
+`user.name` once the caller is known. Every line logged while handling the request carries
+all of them.
+
+The MDC keys are dotted ECS field names on purpose — the ECS formatter nests dotted keys, so
+`trace.id` is emitted as `{"trace":{"id":"…"}}`, a real ECS field rather than an ad-hoc flat
+one. `MDC.clear()` runs in a `finally` block because servlet threads are pooled and a leaked
+trace id would be attributed to the next caller.
+
+A caller may supply `X-Request-Id` to continue a trace across services. It is accepted only
+if it matches `[A-Za-z0-9._-]{1,64}` and otherwise replaced — the value is echoed back in a
+response header and written into every log line, so an unvalidated one invites header
+injection. The id is always echoed as `X-Request-Id` so a client can quote it in a bug report.
+
+### Rules this setup depends on
+
+- **Never `System.out`.** A raw text line in the middle of a JSON stream is an unparseable
+  record to every log shipper. That is also why `spring.jpa.show-sql` is set to `false`:
+  Hibernate's `show-sql` writes to `System.out` directly, bypassing Logback. Use
+  `logging.level.org.hibernate.SQL=DEBUG` instead (commented out in `application.properties`).
+- **The file must stay named `logback-spring.xml`.** `StructuredLogEncoder` reads the Spring
+  `Environment` from the Logback context, which only Boot's `-spring` variant populates.
+  Renaming it to `logback.xml` fails startup with *"Unable to find Spring Environment in
+  logger context"*.
+- **stdout only, no file appender** — 12-factor, and in Kubernetes the kubelet owns rotation.
+- Stack traces are serialised into the `error.stack_trace` *field*, so a multi-line exception
+  stays one log record.
+- Never log the token. `JwtAuthFilter` logs that a token was rejected, never its contents.
+
 ## Configuration
 
 `src/main/resources/application.properties` is committed with **env placeholders only**.
@@ -194,6 +254,10 @@ No secret is ever in the repo.
 | `JWT_SECRET` | *(required)* | **Base64-encoded, ≥ 32 bytes** for HS256 |
 | `KAFKA_SERVERS` | `localhost:9092` | |
 | `INVENTORY_URL` | `http://localhost:8081` | the `inventory-service` base URL |
+| `DEPLOY_ENV` | `local` | ECS `service.environment` |
+| `APP_VERSION` | `unknown` | ECS `service.version`; set it to the image tag in the deploy |
+| `HOSTNAME` | `unknown` | ECS `service.node.name`; Kubernetes sets it to the pod name |
+| `SPRING_PROFILES_ACTIVE` | *(none)* | set to `local` or `dev` for plain-text logs |
 
 ```bash
 # generate a valid JWT_SECRET
@@ -273,8 +337,11 @@ Honest list of what a reviewer would flag:
 - **Kubernetes manifests are not in this repo.** The pipeline patches
   `deployment/shopflow` on the k3s node, but the manifest that created it lives only on that
   box. Losing the instance means rebuilding the deployment by hand.
-- **Test coverage is one `contextLoads()` test.** None of the interesting behaviour — stock
-  decrement, version conflict, order-visibility rules, circuit-breaker fallback — is covered.
+- **Test coverage is thin.** `RequestCorrelationFilterTest` and `JsonLoggingTest` cover the
+  logging setup, but the interesting domain behaviour — stock decrement, version conflict,
+  order-visibility rules, circuit-breaker fallback — is not covered. `contextLoads()` needs a
+  reachable PostgreSQL and fails without one; CI builds with `-DskipTests`, so that failure
+  is currently invisible.
 - **Spring Security's authentication machinery is unused.** `AuthController.login()` compares
   the password by hand instead of going through `AuthenticationManager`, which leaves
   `CustomUserDetailsService` as dead code. A consequence: roles come from the token claim, so a
@@ -285,12 +352,23 @@ Honest list of what a reviewer would flag:
 - **Triple parsing.** `isTokenValid`, `extractUsername`, and `extractRole` each run a full
   signature verification; one parse returning `Claims` would do.
 - **Role casing is inconsistent** — `"Customer"` vs `"ADMIN"` (see *Creating an admin*).
-- **Leftover debug output.** `System.out.println("DEBUG ROLE: …")` in `JwtAuthFilter` prints
-  every caller's role to stdout; `InventoryClient` also uses `System.out` while the rest of the
-  codebase uses SLF4J.
+- **MDC does not reach other threads.** `OrderEventPublisher`'s Kafka callback runs on a
+  producer thread, so its success/failure lines carry no `trace.id` — exactly the lines you
+  would want to correlate. Fix is to capture `MDC.getCopyOfContextMap()` before `send()` and
+  restore it inside `whenComplete`.
+- **The access-log status can be wrong** for an exception that escapes the whole filter chain,
+  because the container sets the status after the filter's `finally` block has already read it.
+  Anything handled by `GlobalExceptionHandler` — i.e. everything in practice — is accurate.
+- **`JwtAuthFilter` is registered twice.** As a `@Component` that is also a `Filter`, Boot
+  registers it with the servlet container *and* `SecurityConfig` adds it to the security
+  chain. `OncePerRequestFilter` stops it running twice per request, but it also runs for paths
+  the security chain would not match. Registering it with a disabled
+  `FilterRegistrationBean` is the usual fix.
+- **A missing `role` claim yields the authority `ROLE_null`** rather than a rejection.
 - **No refresh tokens and no revocation** — a token is valid for its full hour.
 - **`ddl-auto=update`** should become a real migration tool (Flyway/Liquibase) before this sees
   production data.
 - **Minor:** `spring-boot-starter-actuator` is declared twice in `pom.xml`; actuator settings are
   duplicated across `application.properties` and `application.yml`; `pom.xml` targets Java 17
-  while the Dockerfile builds on 21.
+  while the Dockerfile builds on 21; `InventoryClient` still uses `SimpleClientHttpRequestFactory`,
+  which opens a fresh connection per call.
