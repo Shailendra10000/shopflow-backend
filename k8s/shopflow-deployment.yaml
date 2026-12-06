@@ -1,133 +1,124 @@
 # The service.
 #
-# IMPORTANT: this file is a RECONSTRUCTION. The Deployment it describes already exists on the
-# k3s node and was created by hand, so it has never been in version control. This was written
-# from what the application and the pipeline require, not from the live object. Diff it before
-# applying anything:
+# Reconciled against the live object on 2026-12-06, so this now reproduces what is actually
+# running rather than guessing at it. Applying it should be a no-op:
 #
-#     sudo k3s kubectl get deploy shopflow -o yaml > live.yaml
-#     diff <(sudo k3s kubectl get deploy shopflow -o yaml) k8s/shopflow-deployment.yaml
+#     kubectl diff -f k8s/shopflow-deployment.yaml
 #
-# Applying a wrong spec over a working Deployment is worse than having no file at all: a
-# mistyped secret name is a CrashLoopBackOff, not an error message.
+# Values that look like they could be tidied are mostly deliberate matches to the live
+# Deployment. Changing them here changes production, so each difference is called out in
+# k8s/README.md under "Improvements not applied" instead of being slipped in.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: shopflow
+  namespace: default
   labels:
     app: shopflow
 spec:
-  # One replica on purpose. ddl-auto=update means every instance may alter the schema at
-  # startup, and two doing that at once against the same database is a race. Scaling past one
-  # should wait until Flyway owns the schema.
+  # One replica, and worth keeping that way for now: ddl-auto=update means every instance may
+  # alter the schema at startup, and two doing that at once is a race.
   replicas: 1
-  revisionHistoryLimit: 3
+  revisionHistoryLimit: 10
   selector:
     matchLabels:
       app: shopflow
   strategy:
     type: RollingUpdate
     rollingUpdate:
-      maxUnavailable: 0   # with one replica, never drop the only pod before the new one is ready
-      maxSurge: 1
+      maxSurge: 25%
+      maxUnavailable: 25%
   template:
     metadata:
       labels:
         app: shopflow
-      annotations:
-        prometheus.io/scrape: "true"
-        prometheus.io/path: /actuator/prometheus
-        prometheus.io/port: "8080"
     spec:
+      # No imagePullSecrets here, matching the live object: the ecr-pull secret reaches pods
+      # through the default ServiceAccount, not through this spec.
       containers:
         # The container name MUST stay "shopflow": the deploy workflow runs
         #   kubectl set image deployment/shopflow shopflow=<image>
         # and that second "shopflow" is this name. Renaming it breaks the pipeline.
         - name: shopflow
-          # A bootstrap value only. The workflow replaces it with the commit-SHA tag on every
-          # deploy, so the running image is normally :<sha>, not :latest. Re-applying this file
-          # resets it to :latest - which the workflow also pushes, so it is the same bits as
-          # the newest successful build, but it does undo the pinned SHA.
+          # The pipeline replaces this with the commit-SHA tag on every deploy, so the running
+          # pod is normally on :<sha> - right now e8be716. Re-applying this file resets it to
+          # :latest, which is the same bits as the newest successful build but loses the record
+          # of which commit is running. Re-apply when the shape of the Deployment changes, not
+          # as a way to ship code.
           image: 944870884752.dkr.ecr.us-east-2.amazonaws.com/shopflow:latest
           imagePullPolicy: Always
           ports:
-            - name: http
-              containerPort: 8080
+            - containerPort: 8080
+              protocol: TCP
           env:
+            - name: KAFKA_SERVERS
+              value: kafka:9092
             - name: DB_URL
-              value: jdbc:postgresql://postgres:5432/shopflow   # RECONCILE: real host/port
+              value: jdbc:postgresql://postgres:5432/shopflow
             - name: DB_USERNAME
-              value: postgres                                   # RECONCILE
+              value: postgres
             - name: DB_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: shopflow-secrets                        # RECONCILE: real secret name
-                  key: db-password
+                  name: shopflow-db
+                  key: DB_PASSWORD
+            - name: INVENTORY_URL
+              value: http://inventory-service:8081
             - name: JWT_SECRET
               # Must be identical across replicas, or a token minted by one pod is rejected by
               # another. That is why JwtService takes the key from the environment.
               valueFrom:
                 secretKeyRef:
-                  name: shopflow-secrets
-                  key: jwt-secret
-            - name: KAFKA_SERVERS
-              value: kafka:9092                                 # RECONCILE
-            - name: INVENTORY_URL
-              value: http://inventory-service:8081              # RECONCILE
-            - name: DEPLOY_ENV
-              value: production                                 # ECS service.environment
-            # Keeps the JVM inside the container limit below. Without it the JVM sizes its
-            # heap from the node's memory and gets OOMKilled under load.
+                  name: shopflow-jwt
+                  key: JWT_SECRET
             - name: JAVA_TOOL_OPTIONS
-              value: "-XX:MaxRAMPercentage=75"
+              # Fixed heap against the 1Gi limit below, as configured live.
+              value: -Xmx768m
           resources:
             requests:
-              cpu: 200m
-              memory: 384Mi
+              cpu: 250m
+              memory: 512Mi
             limits:
-              memory: 768Mi
-              # No CPU limit deliberately: throttling a JVM during startup is how a readiness
-              # probe times out on a small node.
-          # Startup is slow (~20s on a fast machine, more on a small instance), and it is a
-          # different question from "is it healthy now". A startupProbe holds the other two
-          # off until the app is up, instead of padding initialDelaySeconds and making every
-          # later failure slow to detect.
+              memory: 1Gi
+              # No CPU limit, matching live. Throttling a JVM during startup is how a
+              # readiness probe times out on a small node.
+          # 30 x 10s = 300s for the application to come up before the other two probes start.
+          # Note it probes LIVENESS, not readiness - that is how the live object is configured.
           #
-          # Budget here is 24 x 5s = 120s. The pipeline's `kubectl rollout status --timeout`
-          # must be LONGER than this, or the deploy step reports failure while the pod is
-          # still legitimately starting.
+          # This budget is longer than the pipeline's `kubectl rollout status --timeout=180s`,
+          # so a genuinely slow start would be reported as a failed deploy even though the pod
+          # recovers. Observed startup is ~20s, so it has never happened; if it ever does, the
+          # timeout is the thing to raise.
           startupProbe:
             httpGet:
-              path: /actuator/health/readiness
-              port: http
-            periodSeconds: 5
-            failureThreshold: 24
+              path: /actuator/health/liveness
+              port: 8080
+              scheme: HTTP
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 30
+            successThreshold: 1
           readinessProbe:
             httpGet:
               path: /actuator/health/readiness
-              port: http
+              port: 8080
+              scheme: HTTP
             periodSeconds: 10
+            timeoutSeconds: 5
             failureThreshold: 3
+            successThreshold: 1
           livenessProbe:
             httpGet:
               path: /actuator/health/liveness
-              port: http
-            periodSeconds: 20
+              port: 8080
+              scheme: HTTP
+            periodSeconds: 10
+            timeoutSeconds: 5
             failureThreshold: 3
-          securityContext:
-            # The image already runs as uid 1001 (see Dockerfile); this makes it explicit and
-            # enforced rather than conventional.
-            runAsNonRoot: true
-            runAsUser: 1001
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: ["ALL"]
-          volumeMounts:
-            # readOnlyRootFilesystem needs a writable /tmp: the JVM puts hsperfdata there, and
-            # Tomcat wants a scratch directory.
-            - name: tmp
-              mountPath: /tmp
-      volumes:
-        - name: tmp
-          emptyDir: {}
+            successThreshold: 1
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File
+      dnsPolicy: ClusterFirst
+      restartPolicy: Always
+      schedulerName: default-scheduler
+      terminationGracePeriodSeconds: 30

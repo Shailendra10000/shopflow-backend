@@ -30,6 +30,8 @@ spec:
         prometheus.io/path: /actuator/prometheus
         prometheus.io/port: "8080"
     spec:
+      # No imagePullSecrets, same as the service: the ecr-pull secret reaches pods through the
+      # default ServiceAccount.
       containers:
         # Name must match whatever the workflow passes to `kubectl set image`, i.e.
         #   kubectl set image deployment/shopflow-gateway shopflow-gateway=<image>
@@ -58,30 +60,39 @@ spec:
               memory: 256Mi
             limits:
               memory: 512Mi
-          # Faster than the service's budget (12 x 5s = 60s) because there is no database or
-          # entity manager to initialise.
+          # 12 x 5s = 60s, far shorter than the service's 300s: there is no database or entity
+          # manager to initialise, and the image was measured starting in 4.9s.
+          #
+          # timeoutSeconds is 5 rather than the 1s default, matching the service. A 1s probe
+          # timeout against a JVM under load flaps.
           startupProbe:
             httpGet:
               path: /actuator/health/readiness
               port: http
             periodSeconds: 5
+            timeoutSeconds: 5
             failureThreshold: 12
           readinessProbe:
             httpGet:
               path: /actuator/health/readiness
               port: http
             periodSeconds: 10
+            timeoutSeconds: 5
             failureThreshold: 3
           livenessProbe:
             httpGet:
               path: /actuator/health/liveness
               port: http
             periodSeconds: 20
+            timeoutSeconds: 5
             failureThreshold: 3
           # Note what these probes do NOT do: they say nothing about whether the service
           # behind the gateway is up. That is deliberate. Tying the gateway's readiness to its
           # upstream means a service outage also removes the thing that would have returned a
           # useful error, and makes the outage look like a gateway failure.
+          # Verified, not assumed: this image was run with --read-only --tmpfs /tmp --user 1001
+          # and started in 4.9s with both probe endpoints answering 200. The service does not
+          # carry this hardening yet - see "Improvements not applied" in k8s/README.md.
           securityContext:
             runAsNonRoot: true
             runAsUser: 1001

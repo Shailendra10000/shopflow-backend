@@ -1,26 +1,31 @@
-# Internal address for the service.
+# How the API is reached today.
 #
-# RECONCILE BEFORE APPLYING: ClusterIP is what this should be once the gateway is the public
-# entry point - the service becomes reachable only from inside the cluster. If the live
-# Service is currently NodePort or LoadBalancer, applying this REMOVES the way you reach the
-# API today. Check first:
+# Reconciled against the live object on 2026-12-06. An earlier version of this file declared
+# ClusterIP, which would have been WRONG to apply: the live Service is a LoadBalancer, and
+# narrowing it would have cut off external access to the API.
 #
-#     sudo k3s kubectl get svc shopflow
-#
-# Deploy the gateway first, confirm traffic flows through it, and only then narrow this.
+# On k3s, type LoadBalancer is served by svclb (klipper-lb), which binds the port on the node
+# itself - hence EXTERNAL-IP 172.31.46.38, the node's private address. The API answers on
+# port 8080 of the node.
 apiVersion: v1
 kind: Service
 metadata:
   name: shopflow
+  namespace: default
   labels:
     app: shopflow
 spec:
-  type: ClusterIP
+  type: LoadBalancer
   selector:
     app: shopflow
   ports:
-    - name: http
-      port: 8080
-      targetPort: http
-# The gateway reaches this as http://shopflow:8080, which is what SHOPFLOW_URI is set to in
-# gateway-deployment.yaml.
+    - port: 8080
+      targetPort: 8080
+      protocol: TCP
+      # Pinned to the port already allocated, so recreating this Service from scratch does not
+      # hand out a different one. Drop this line if you would rather Kubernetes choose; nothing
+      # should depend on it, since callers use port 8080 above.
+      nodePort: 32311
+# Once the gateway is the front door, this could become ClusterIP so the service is reachable
+# only from inside the cluster. Do that as a separate, deliberate change - after confirming
+# traffic actually flows through the gateway - not as a side effect of applying this file.
