@@ -9,6 +9,12 @@ permissions:
   id-token: write
   contents: read
 
+# Two deploys racing to kubectl set image on the same deployment is never what anyone wants;
+# the later commit should win, so cancel-in-progress stays false and they queue instead.
+concurrency:
+  group: deploy-shopflow
+  cancel-in-progress: false
+
 env:
   SERVICE: shopflow
   ROLE_ARN: arn:aws:iam::944870884752:role/shopflow-github-deploy
@@ -17,7 +23,61 @@ env:
   INSTANCE_ID: i-0cdc07fe8fd52cf82
 
 jobs:
+  # The image is built with -DskipTests, so without this job nothing ever ran the tests and a
+  # green pipeline said nothing about correctness. It needs no AWS credentials, so it cannot
+  # be held up by the deploy environment.
+  test:
+    runs-on: ubuntu-latest
+
+    services:
+      # ShopflowDemoApplicationTests loads the full context, which needs a real database.
+      # Kafka is deliberately absent: Spring Kafka does not contact a broker during startup,
+      # so the context loads without one.
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: shopflow
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        # Health check rather than a sleep. A fixed sleep is how this test intermittently
+        # fails: pg_isready can accept connections a moment before the server really settles.
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          # 21 to match the runtime image, even though the POM targets 17 bytecode.
+          java-version: '21'
+          cache: maven
+
+      - name: Generate a throwaway JWT signing key
+        # JwtService needs a Base64 key of at least 256 bits. Minted per run so no key
+        # material, not even a dummy, is committed to the repository.
+        run: echo "JWT_SECRET=$(openssl rand -base64 32)" >> "$GITHUB_ENV"
+
+      - name: Test the service
+        env:
+          DB_URL: jdbc:postgresql://localhost:5432/shopflow
+          DB_USERNAME: postgres
+          DB_PASSWORD: postgres
+        run: ./mvnw -B test
+
+      - name: Test the gateway
+        run: ./mvnw -B -f gateway/pom.xml test
+
   build-and-deploy:
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - name: Check out code
@@ -34,19 +94,49 @@ jobs:
 
       - name: Build and push image
         run: |
+          set -euo pipefail
           IMAGE=$ECR_REGISTRY/$SERVICE
-          docker build -t $IMAGE:$GITHUB_SHA -t $IMAGE:latest .
-          docker push $IMAGE:$GITHUB_SHA
-          docker push $IMAGE:latest
+          docker build -t "$IMAGE:$GITHUB_SHA" -t "$IMAGE:latest" .
+          docker push "$IMAGE:$GITHUB_SHA"
+          docker push "$IMAGE:latest"
+
+      # Checked before sending anything, because an instance that SSM cannot see produces a
+      # confusing failure three steps later. This is the first thing to look at when a
+      # previously working pipeline starts failing without a code change.
+      - name: Check the instance is reachable through SSM
+        run: |
+          set -euo pipefail
+          online=$(aws ssm describe-instance-information \
+            --filters "Key=InstanceIds,Values=$INSTANCE_ID" \
+            --query "length(InstanceInformationList[?PingStatus=='Online'])" \
+            --output text)
+
+          if [ "$online" != "1" ]; then
+            echo "::error::SSM does not report $INSTANCE_ID as Online, so nothing can be deployed."
+            echo "Usual causes, in order of likelihood:"
+            echo "  1. the instance is stopped or terminated"
+            echo "  2. the SSM agent is not running on it"
+            echo "  3. its instance profile lost AmazonSSMManagedInstanceCore"
+            echo "Current EC2 state:"
+            aws ec2 describe-instances --instance-ids "$INSTANCE_ID" \
+              --query "Reservations[].Instances[].{State:State.Name,Type:InstanceType,AZ:Placement.AvailabilityZone,Launched:LaunchTime}" \
+              --output table || echo "  (describe-instances also failed - the instance may no longer exist)"
+            exit 1
+          fi
+
+          echo "SSM reports $INSTANCE_ID Online."
 
       - name: Deploy to Kubernetes via SSM
         run: |
+          set -euo pipefail
+
           PARAMS=$(jq -n --arg s "$SERVICE" --arg img "$ECR_REGISTRY/$SERVICE:$GITHUB_SHA" '{commands: [
             "set -e",
             "export KUBECONFIG=/etc/rancher/k3s/k3s.yaml",
             "kubectl set image deployment/\($s) \($s)=\($img)",
             "kubectl rollout status deployment/\($s) --timeout=90s"
           ]}')
+
           COMMAND_ID=$(aws ssm send-command \
             --instance-ids "$INSTANCE_ID" \
             --document-name "AWS-RunShellScript" \
@@ -54,8 +144,32 @@ jobs:
             --parameters "$PARAMS" \
             --query "Command.CommandId" --output text)
           echo "SSM command id: $COMMAND_ID"
-          aws ssm wait command-executed --command-id "$COMMAND_ID" --instance-id "$INSTANCE_ID" || true
-          aws ssm get-command-invocation --command-id "$COMMAND_ID" --instance-id "$INSTANCE_ID" \
-            --query "{Status:Status,Output:StandardOutputContent,Errors:StandardErrorContent}" --output json
-          STATUS=$(aws ssm get-command-invocation --command-id "$COMMAND_ID" --instance-id "$INSTANCE_ID" --query Status --output text)
-          test "$STATUS" = "Success"
+
+          # The wait's exit code is kept rather than discarded with "|| true": a wait that
+          # fails is itself the diagnosis (the command never finished, or was cancelled).
+          # Execution continues only so the invocation detail below can be printed first.
+          wait_rc=0
+          aws ssm wait command-executed \
+            --command-id "$COMMAND_ID" --instance-id "$INSTANCE_ID" || wait_rc=$?
+
+          invocation=$(aws ssm get-command-invocation \
+            --command-id "$COMMAND_ID" --instance-id "$INSTANCE_ID" --output json)
+          status=$(jq -r '.Status' <<<"$invocation")
+          details=$(jq -r '.StatusDetails' <<<"$invocation")
+
+          echo "--- remote stdout ---"
+          jq -r '.StandardOutputContent' <<<"$invocation"
+          echo "--- remote stderr ---"
+          jq -r '.StandardErrorContent' <<<"$invocation"
+          echo "---------------------"
+
+          if [ "$wait_rc" -ne 0 ]; then
+            echo "::error::aws ssm wait exited $wait_rc - the command did not complete inside the wait window."
+          fi
+
+          if [ "$status" != "Success" ]; then
+            echo "::error::Deploy failed with status $status ($details). The remote output above is from kubectl on the k3s node."
+            exit 1
+          fi
+
+          echo "Rolled out $SERVICE at ${GITHUB_SHA::7}."
