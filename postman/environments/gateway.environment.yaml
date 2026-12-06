@@ -1,9 +1,20 @@
 name: gateway
 values:
   - key: baseUrl
-    value: 'http://3.17.69.212'
+    value: 'http://shopflow-alb-1823903249.us-east-2.elb.amazonaws.com'
     enabled: true
     type: default
     description: >-
-      The Spring Cloud Gateway, on port 80. Needs an inbound rule for port 80 in the
-      EC2 security group; without it this target is unreachable from outside the node.
+      The public entry point: the ALB, listening on port 80.
+
+      This URL does not change when the gateway is switched on. Before the target group
+      attachment moves to port 80, the ALB forwards to the service directly on 8080 and the
+      gateway is not in the path; afterwards the same URL goes
+      ALB -> Traefik -> Ingress -> gateway -> service. So a run against this environment
+      before the switch is a baseline, not a test of the gateway.
+
+      Tell which one you are hitting by the X-Request-Id on a response with no inbound id:
+      both mint a 32-hex value, but only the gateway's appears in the gateway pod's logs.
+
+      Reachable only from the single IP allowed by the ALB's security group. From any other
+      network this times out rather than refusing, which looks like the service being down.

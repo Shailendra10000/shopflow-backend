@@ -5,6 +5,16 @@ values:
     enabled: true
     type: default
     description: >-
-      The service itself, bypassing the gateway. Reachable today because the security
-      group allows 8080. Worth closing once the gateway carries traffic - a front door
-      is not a front door while the side door is open.
+      The service on the instance, bypassing both the ALB and the gateway. Useful for telling
+      a gateway fault from a service fault: run the collection against this and against the
+      gateway environment, and a difference localises the problem to the edge.
+
+      This stops working on purpose. Once the 8080 security-group rules are removed - the
+      point of putting a gateway in front - nothing outside the VPC can reach the instance
+      directly and this target will time out.
+
+      After that, get the same comparison with a tunnel instead, which needs no firewall hole:
+
+        kubectl port-forward svc/shopflow 8080:8080
+
+      then set baseUrl to http://localhost:8080 for the run.
