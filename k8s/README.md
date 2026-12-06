@@ -120,10 +120,32 @@ curl -i http://localhost/products          # through traefik -> ingress -> gatew
 curl -i http://3.17.69.212/products        # the same, from the internet
 ```
 
-**4. Allow port 80 inbound** in the EC2 security group if the second command cannot connect.
-Traefik was already listening on 80 before any of this, yet an external request got no
-connection at all rather than a 404 from Traefik — which means the security group is blocking
-it. Both the port conflict and the firewall rule had to be fixed; neither alone is enough.
+**4. Let the ALB reach port 80.** Public traffic does not arrive at the instance directly — it
+comes through an Application Load Balancer, and the instance's security group is managed in
+Terraform. Two rules there, and both matter:
+
+- **Allow 80 from the ALB's security group, not from the internet.** `0.0.0.0/0` on the node
+  would make the ALB bypassable, which defeats having one.
+- **Do not change the target group's `port` from 8080 to 80.** That attribute forces the target
+  group to be replaced, which collides with its fixed `name` and with the listener that
+  references it. Change the `port` on the `aws_lb_target_group_attachment` instead: an
+  attachment's port overrides the target group's for that target, so the plan is a
+  re-registration rather than a rebuild.
+
+Also check the target group's **health check** before switching. If it names port 8080
+explicitly it will keep probing the service directly and will break in step 5 below; if it uses
+`traffic-port` it follows the attachment to 80 automatically. On port 80 the check reaches the
+*gateway's* `/actuator/health`, which is deliberately independent of whether the service behind
+it is up — see the note in `gateway-deployment.yaml`.
+
+**5. Close the side doors**, once ALB → 80 → gateway is healthy:
+
+- remove the security-group rules that expose 8080, both from a home IP and from the ALB
+- change `shopflow-service.yaml` from `LoadBalancer` to `ClusterIP`, so the service is only
+  reachable through the gateway
+
+Until step 5, the front door has an open side door: the service answers on 8080 regardless of
+the gateway.
 
 From then on the pipeline rolls the gateway automatically, like the service.
 
