@@ -100,18 +100,41 @@ jobs:
           docker push "$IMAGE:$GITHUB_SHA"
           docker push "$IMAGE:latest"
 
-      # Checked before sending anything, because an instance that SSM cannot see produces a
-      # confusing failure three steps later. This is the first thing to look at when a
-      # previously working pipeline starts failing without a code change.
+      # An instance SSM cannot see produces a confusing failure in the step after this one, so
+      # it is worth finding out early. But this is a DIAGNOSTIC, and a diagnostic must never be
+      # the reason a deploy fails: only a definite "not Online" answer stops the pipeline. If
+      # the probe cannot run at all - most likely because the deploy role is not allowed to
+      # call it - the step stands aside and lets the real deploy report for itself.
+      #
+      # Note the deliberate absence of -e: every failure here is handled explicitly.
       - name: Check the instance is reachable through SSM
         run: |
-          set -euo pipefail
-          online=$(aws ssm describe-instance-information \
+          set -uo pipefail
+
+          probe=$(aws ssm describe-instance-information \
             --filters "Key=InstanceIds,Values=$INSTANCE_ID" \
             --query "length(InstanceInformationList[?PingStatus=='Online'])" \
-            --output text)
+            --output text 2>&1)
+          probe_rc=$?
 
-          if [ "$online" != "1" ]; then
+          if [ "$probe_rc" -ne 0 ]; then
+            case "$probe" in
+              *AccessDenied*|*UnauthorizedOperation*)
+                echo "::notice::Skipping the SSM preflight: the deploy role cannot call ssm:DescribeInstanceInformation."
+                echo "To get an early, explicit failure when the instance is unreachable, add to"
+                echo "$ROLE_ARN:"
+                echo '    { "Effect": "Allow", "Action": "ssm:DescribeInstanceInformation", "Resource": "*" }'
+                echo "Resource must be \"*\" - this particular action does not support resource-level permissions."
+                ;;
+              *)
+                echo "::warning::SSM preflight could not run: $probe"
+                ;;
+            esac
+            echo "Continuing to the deploy step, which reports its own diagnostics."
+            exit 0
+          fi
+
+          if [ "$probe" != "1" ]; then
             echo "::error::SSM does not report $INSTANCE_ID as Online, so nothing can be deployed."
             echo "Usual causes, in order of likelihood:"
             echo "  1. the instance is stopped or terminated"
@@ -120,7 +143,7 @@ jobs:
             echo "Current EC2 state:"
             aws ec2 describe-instances --instance-ids "$INSTANCE_ID" \
               --query "Reservations[].Instances[].{State:State.Name,Type:InstanceType,AZ:Placement.AvailabilityZone,Launched:LaunchTime}" \
-              --output table || echo "  (describe-instances also failed - the instance may no longer exist)"
+              --output table 2>/dev/null || echo "  (ec2:DescribeInstances is also unavailable, so the state cannot be shown)"
             exit 1
           fi
 
