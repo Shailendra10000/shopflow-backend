@@ -1,0 +1,20 @@
+$kind: http-request
+method: POST
+url: '{{baseUrl}}/orders/{{placedOrderId}}/cancel'
+order: 13000
+headers:
+  - key: Authorization
+    value: 'Bearer {{token}}'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      // The same order "12 ..." just cancelled. A 200 here would mean the stock it held was
+      // given back twice and the customer notified twice.
+      pm.test('an already-cancelled order cannot be cancelled again', function () {
+        pm.response.to.have.status(409);
+      });
+
+      pm.test('the refusal says why', function () {
+        pm.expect(pm.response.json().detail).to.include('already cancelled');
+      });

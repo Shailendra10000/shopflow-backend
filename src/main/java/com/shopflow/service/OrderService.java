@@ -7,12 +7,17 @@ import com.shopflow.entity.OrderItem;
 import com.shopflow.entity.Product;
 import com.shopflow.entity.User;
 import com.shopflow.exception.InsufficientStockException;
+import com.shopflow.exception.OrderNotCancellableException;
+import com.shopflow.exception.OrderNotFoundException;
 import com.shopflow.exception.ProductNotFoundException;
+import com.shopflow.messaging.OrderCancellation;
 import com.shopflow.messaging.OrderEventPublisher;
 import com.shopflow.repository.OrderRepository;
 import com.shopflow.repository.ProductRepository;
 import com.shopflow.repository.UserRepository;
 import com.shopflow.security.CurrentUser;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -28,17 +33,20 @@ public class OrderService {
     private final UserRepository userRepository;
     private final InventoryClient inventoryClient;
     private final OrderEventPublisher orderEventPublisher;
+    private final ApplicationEventPublisher applicationEventPublisher;
 
     public OrderService(OrderRepository orderRepository,
                         ProductRepository productRepository,
                         UserRepository userRepository,
                         InventoryClient inventoryClient,
-                        OrderEventPublisher orderEventPublisher) {
+                        OrderEventPublisher orderEventPublisher,
+                        ApplicationEventPublisher applicationEventPublisher) {
         this.orderRepository = orderRepository;
         this.productRepository = productRepository;
         this.userRepository = userRepository;
         this.inventoryClient = inventoryClient;
         this.orderEventPublisher = orderEventPublisher;
+        this.applicationEventPublisher = applicationEventPublisher;
     }
 
     /**
@@ -99,6 +107,47 @@ public class OrderService {
 
         orderEventPublisher.orderPlaced(saved);
         return saved;
+    }
+
+    /**
+     * Cancels an order on behalf of its owner and gives its stock back, atomically.
+     * <p>
+     * Owner only, admins included: an order that is not this user's is reported as not found,
+     * exactly as GET /orders/{id} does for a customer, so the response never reveals that
+     * someone else's order id exists.
+     * <p>
+     * Restoring stock twice is prevented at two levels. A cancel that arrives after another
+     * one committed reads CANCELLED and is refused by {@link Order#cancel()}. Two that run at
+     * the same moment both read PLACED, but the order's {@code @Version} lets only one UPDATE
+     * succeed; the other fails at the flush below and its whole transaction, stock included,
+     * rolls back.
+     * <p>
+     * The notification is raised here but sent only after commit (see OrderCancelledListener),
+     * so a cancel that rolls back never notifies anyone.
+     *
+     * @throws OrderNotFoundException       no such order, or not this user's  -> 404
+     * @throws OrderNotCancellableException not PLACED, or lost a race          -> 409
+     */
+    @Transactional
+    public Order cancelOrder(int orderId, String username) {
+        Order order = orderRepository.findByIdAndUsernameWithProducts(orderId, username)
+                .orElseThrow(() -> new OrderNotFoundException(orderId));
+
+        order.cancel();
+        for (OrderItem item : order.getOrderItems()) {
+            item.getProduct().increaseStock(item.getQuantity());
+        }
+
+        try {
+            // Flush now, not at commit, so a version conflict surfaces here as an exception we
+            // can turn into a meaningful 409 - and before the notification is raised.
+            orderRepository.saveAndFlush(order);
+        } catch (OptimisticLockingFailureException concurrentCancel) {
+            throw OrderNotCancellableException.concurrentChange(orderId);
+        }
+
+        applicationEventPublisher.publishEvent(new OrderCancellation(orderId, username));
+        return order;
     }
 
     public List<Order> getAllOrders() {

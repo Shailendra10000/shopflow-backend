@@ -84,7 +84,21 @@ public class OrderController {
                         oi.getUnitPrice()
                 )).toList();
 
-        return new OrderResponseDto(order.getId(), items);
+        return new OrderResponseDto(order.getId(), order.getStatus(), items);
+    }
+
+    /**
+     * Cancels one of the caller's own orders and returns it, now CANCELLED.
+     * <p>
+     * {@code 404} if the order does not exist or belongs to someone else (the same answer, so
+     * other customers' order ids cannot be probed). {@code 409} if it is already cancelled or
+     * has shipped. Admins get no exception here: cancelling is the owner's decision.
+     */
+    @PostMapping("/orders/{id}/cancel")
+    public ResponseEntity<OrderResponseDto> cancelOrder(@PathVariable Integer id,
+                                                        Authentication authentication) {
+        Order cancelled = orderService.cancelOrder(id, authentication.getName());
+        return ResponseEntity.ok(toResponseDto(cancelled));
     }
 
     @GetMapping("/orders/{id}")
