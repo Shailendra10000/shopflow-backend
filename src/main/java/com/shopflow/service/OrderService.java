@@ -21,6 +21,8 @@ import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -129,11 +131,14 @@ public class OrderService {
      * @throws OrderNotCancellableException not PLACED, or lost a race          -> 409
      */
     @Transactional
-    public Order cancelOrder(int orderId, String username) {
+    public Order cancelOrder(int orderId, String username, String reason) {
         Order order = orderRepository.findByIdAndUsernameWithProducts(orderId, username)
                 .orElseThrow(() -> new OrderNotFoundException(orderId));
 
-        order.cancel();
+        // Truncated to what a PostgreSQL timestamp holds. The JVM clock has sub-microsecond
+        // precision and PostgreSQL rounds the extra digits away, so without this the event's
+        // occurredAt and the stored cancelled_at would differ by up to a microsecond.
+        order.cancel(reason, Instant.now().truncatedTo(ChronoUnit.MICROS));
         for (OrderItem item : order.getOrderItems()) {
             item.getProduct().increaseStock(item.getQuantity());
         }
@@ -146,7 +151,8 @@ public class OrderService {
             throw OrderNotCancellableException.concurrentChange(orderId);
         }
 
-        applicationEventPublisher.publishEvent(new OrderCancellation(orderId, username));
+        applicationEventPublisher.publishEvent(new OrderCancellation(
+                orderId, username, order.getCancelReason(), order.getCancelledAt()));
         return order;
     }
 

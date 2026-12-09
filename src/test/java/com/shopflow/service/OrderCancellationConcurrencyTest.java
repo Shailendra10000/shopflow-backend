@@ -2,16 +2,19 @@ package com.shopflow.service;
 
 import com.shopflow.client.InventoryClient;
 import com.shopflow.dto.OrderItemRequestDTO;
+import com.shopflow.entity.Order;
 import com.shopflow.entity.OrderStatus;
 import com.shopflow.entity.Product;
 import com.shopflow.entity.User;
 import com.shopflow.exception.OrderNotCancellableException;
+import com.shopflow.messaging.OrderCancellation;
 import com.shopflow.messaging.OrderEventPublisher;
 import com.shopflow.repository.OrderRepository;
 import com.shopflow.repository.ProductRepository;
 import com.shopflow.repository.UserRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
@@ -29,7 +32,7 @@ import java.util.concurrent.Future;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyInt;
-import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.BDDMockito.given;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -60,6 +63,8 @@ class OrderCancellationConcurrencyTest {
     @Autowired private ProductRepository productRepository;
     @Autowired private UserRepository userRepository;
 
+    private static final String REASON = "Ordered the wrong size";
+
     private String username;
     private int productId;
     private int orderId;
@@ -89,23 +94,33 @@ class OrderCancellationConcurrencyTest {
 
     @Test
     void aCancelledOrderReadsBackAsCancelledWithItsStockReturned() {
-        orderService.cancelOrder(orderId, username);
+        orderService.cancelOrder(orderId, username, REASON);
 
-        assertThat(orderRepository.findByIdWithProducts(orderId).orElseThrow().getStatus())
-                .isEqualTo(OrderStatus.CANCELLED);
+        Order stored = orderRepository.findByIdWithProducts(orderId).orElseThrow();
+        assertThat(stored.getStatus()).isEqualTo(OrderStatus.CANCELLED);
+        // The audit columns survive the round trip through PostgreSQL.
+        assertThat(stored.getCancelReason()).isEqualTo(REASON);
+        assertThat(stored.getCancelledAt()).isNotNull();
         assertThat(stock()).isEqualTo(10);
-        // Sent by the after-commit listener, with the values notification-service needs.
-        verify(orderEventPublisher, times(1)).orderCancelled(orderId, username);
+
+        // Sent by the after-commit listener, with exactly what was stored. Compared exactly:
+        // the service truncates to microseconds so the database cannot round it differently.
+        ArgumentCaptor<OrderCancellation> sent = ArgumentCaptor.forClass(OrderCancellation.class);
+        verify(orderEventPublisher, times(1)).orderCancelled(sent.capture());
+        assertThat(sent.getValue().orderId()).isEqualTo(orderId);
+        assertThat(sent.getValue().username()).isEqualTo(username);
+        assertThat(sent.getValue().reason()).isEqualTo(REASON);
+        assertThat(sent.getValue().cancelledAt()).isEqualTo(stored.getCancelledAt());
     }
 
     @Test
     void aRefusedCancelSendsNoNotification() {
-        orderService.cancelOrder(orderId, username);
+        orderService.cancelOrder(orderId, username, REASON);
 
-        assertThatThrownBy(() -> orderService.cancelOrder(orderId, username))
+        assertThatThrownBy(() -> orderService.cancelOrder(orderId, username, REASON))
                 .isInstanceOf(OrderNotCancellableException.class);
 
-        verify(orderEventPublisher, times(1)).orderCancelled(orderId, username);
+        verify(orderEventPublisher, times(1)).orderCancelled(any(OrderCancellation.class));
         assertThat(stock()).isEqualTo(10);
     }
 
@@ -114,13 +129,13 @@ class OrderCancellationConcurrencyTest {
         String other = "cancel-other-" + UUID.randomUUID().toString().substring(0, 8);
         userRepository.save(new User(other, "irrelevant-hash", "Customer"));
 
-        assertThatThrownBy(() -> orderService.cancelOrder(orderId, other))
+        assertThatThrownBy(() -> orderService.cancelOrder(orderId, other, REASON))
                 .isInstanceOf(com.shopflow.exception.OrderNotFoundException.class);
 
         assertThat(orderRepository.findByIdWithProducts(orderId).orElseThrow().getStatus())
                 .isEqualTo(OrderStatus.PLACED);
         assertThat(stock()).isEqualTo(7);
-        verify(orderEventPublisher, never()).orderCancelled(anyInt(), anyString());
+        verify(orderEventPublisher, never()).orderCancelled(any());
     }
 
     /**
@@ -133,7 +148,7 @@ class OrderCancellationConcurrencyTest {
         CountDownLatch startGate = new CountDownLatch(1);
         Callable<Boolean> cancel = () -> {
             startGate.await();
-            orderService.cancelOrder(orderId, username);
+            orderService.cancelOrder(orderId, username, REASON);
             return true;
         };
 
@@ -161,6 +176,6 @@ class OrderCancellationConcurrencyTest {
         assertThat(stock()).as("stock restored once, not twice").isEqualTo(10);
         assertThat(orderRepository.findByIdWithProducts(orderId).orElseThrow().getStatus())
                 .isEqualTo(OrderStatus.CANCELLED);
-        verify(orderEventPublisher, times(1)).orderCancelled(orderId, username);
+        verify(orderEventPublisher, times(1)).orderCancelled(any(OrderCancellation.class));
     }
 }

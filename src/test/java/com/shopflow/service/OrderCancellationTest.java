@@ -24,6 +24,7 @@ import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 
@@ -48,6 +49,7 @@ class OrderCancellationTest {
     private static final int ORDER_ID = 42;
     private static final String OWNER = "alice";
     private static final String SOMEONE_ELSE = "mallory";
+    private static final String REASON = "Ordered the wrong size";
 
     @Mock private OrderRepository orderRepository;
     @Mock private ProductRepository productRepository;
@@ -84,14 +86,43 @@ class OrderCancellationTest {
     void theOwnerCanCancelAPlacedOrder() {
         ownerCanSee(order);
 
-        Order cancelled = orderService.cancelOrder(ORDER_ID, OWNER);
+        Instant before = Instant.now();
+        Order cancelled = orderService.cancelOrder(ORDER_ID, OWNER, REASON);
 
         assertThat(cancelled.getStatus()).isEqualTo(OrderStatus.CANCELLED);
+        // The audit record: why, and when.
+        assertThat(cancelled.getCancelReason()).isEqualTo(REASON);
+        assertThat(cancelled.getCancelledAt()).isBetween(before, Instant.now());
         assertThat(product.getStock()).as("the 3 units go back on the shelf").isEqualTo(10);
         verify(orderRepository).saveAndFlush(order);
-        // Raised for the after-commit listener - not sent to Kafka directly from here.
-        verify(applicationEventPublisher).publishEvent(new OrderCancellation(ORDER_ID, OWNER));
+
+        // Raised for the after-commit listener - not sent to Kafka directly from here - and
+        // carrying the same reason and timestamp that were stored, so event and record agree.
+        verify(applicationEventPublisher).publishEvent(
+                new OrderCancellation(ORDER_ID, OWNER, REASON, cancelled.getCancelledAt()));
         verifyNoInteractions(orderEventPublisher);
+    }
+
+    @Test
+    void theReasonIsStoredWithoutSurroundingWhitespace() {
+        ownerCanSee(order);
+
+        orderService.cancelOrder(ORDER_ID, OWNER, "  changed my mind \n");
+
+        assertThat(order.getCancelReason()).isEqualTo("changed my mind");
+    }
+
+    @Test
+    void aSecondCancelDoesNotOverwriteTheOriginalReasonOrTime() {
+        ownerCanSee(order);
+        orderService.cancelOrder(ORDER_ID, OWNER, REASON);
+        Instant firstCancelledAt = order.getCancelledAt();
+
+        assertThatThrownBy(() -> orderService.cancelOrder(ORDER_ID, OWNER, "a different reason"))
+                .isInstanceOf(OrderNotCancellableException.class);
+
+        assertThat(order.getCancelReason()).isEqualTo(REASON);
+        assertThat(order.getCancelledAt()).isEqualTo(firstCancelledAt);
     }
 
     @Test
@@ -99,10 +130,12 @@ class OrderCancellationTest {
         // The owner-scoped query finds nothing for a different user, whether or not the id exists.
         given(orderRepository.findByIdAndUsernameWithProducts(ORDER_ID, SOMEONE_ELSE)).willReturn(Optional.empty());
 
-        assertThatThrownBy(() -> orderService.cancelOrder(ORDER_ID, SOMEONE_ELSE))
+        assertThatThrownBy(() -> orderService.cancelOrder(ORDER_ID, SOMEONE_ELSE, REASON))
                 .isInstanceOf(OrderNotFoundException.class);
 
         assertThat(order.getStatus()).isEqualTo(OrderStatus.PLACED);
+        assertThat(order.getCancelReason()).isNull();
+        assertThat(order.getCancelledAt()).isNull();
         assertThat(product.getStock()).isEqualTo(7);
         verify(orderRepository, never()).saveAndFlush(any());
         verifyNoInteractions(applicationEventPublisher);
@@ -112,7 +145,7 @@ class OrderCancellationTest {
     void anUnknownOrderIsReportedAsNotFound() {
         given(orderRepository.findByIdAndUsernameWithProducts(999, OWNER)).willReturn(Optional.empty());
 
-        assertThatThrownBy(() -> orderService.cancelOrder(999, OWNER))
+        assertThatThrownBy(() -> orderService.cancelOrder(999, OWNER, REASON))
                 .isInstanceOf(OrderNotFoundException.class);
         verifyNoInteractions(applicationEventPublisher);
     }
@@ -120,10 +153,10 @@ class OrderCancellationTest {
     @Test
     void aCancelledOrderCannotBeCancelledAgain() {
         ownerCanSee(order);
-        orderService.cancelOrder(ORDER_ID, OWNER);
+        orderService.cancelOrder(ORDER_ID, OWNER, REASON);
         assertThat(product.getStock()).isEqualTo(10);
 
-        assertThatThrownBy(() -> orderService.cancelOrder(ORDER_ID, OWNER))
+        assertThatThrownBy(() -> orderService.cancelOrder(ORDER_ID, OWNER, REASON))
                 .isInstanceOf(OrderNotCancellableException.class)
                 .hasMessageContaining("already cancelled");
 
@@ -140,11 +173,12 @@ class OrderCancellationTest {
         ReflectionTestUtils.setField(order, "status", status);
         ownerCanSee(order);
 
-        assertThatThrownBy(() -> orderService.cancelOrder(ORDER_ID, OWNER))
+        assertThatThrownBy(() -> orderService.cancelOrder(ORDER_ID, OWNER, REASON))
                 .isInstanceOf(OrderNotCancellableException.class)
                 .hasMessageContaining(status.name());
 
         assertThat(order.getStatus()).isEqualTo(status);
+        assertThat(order.getCancelReason()).as("no audit record for a refused cancel").isNull();
         assertThat(product.getStock()).isEqualTo(7);
         verify(orderRepository, never()).saveAndFlush(any());
         verifyNoInteractions(applicationEventPublisher);
@@ -157,7 +191,7 @@ class OrderCancellationTest {
         given(orderRepository.saveAndFlush(order))
                 .willThrow(new ObjectOptimisticLockingFailureException(Order.class, ORDER_ID));
 
-        assertThatThrownBy(() -> orderService.cancelOrder(ORDER_ID, OWNER))
+        assertThatThrownBy(() -> orderService.cancelOrder(ORDER_ID, OWNER, REASON))
                 .isInstanceOf(OrderNotCancellableException.class)
                 .hasMessageContaining("another request");
 

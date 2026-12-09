@@ -3,6 +3,7 @@ package com.shopflow.entity;
 import com.shopflow.exception.OrderNotCancellableException;
 import jakarta.persistence.*;
 
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.List;
 
@@ -64,6 +65,16 @@ public class Order {
     @Version
     @Column(nullable = false, columnDefinition = "bigint default 0")
     private long version;
+
+    // Audit record of the cancellation: when and why. Both NULL until cancel() sets them, and
+    // never changed afterwards because cancel() refuses an order that is no longer PLACED.
+    // An Instant (timestamptz in PostgreSQL), unlike createdAt, so the moment is unambiguous
+    // whatever the server's time zone - and it is the same value sent as occurredAt in the event.
+    @Column(name = "cancelled_at")
+    private Instant cancelledAt;
+
+    @Column(name = "cancel_reason", length = 500)
+    private String cancelReason;
 
     public Order() {
     }
@@ -129,10 +140,25 @@ public class Order {
      * This guards the sequential case (a second cancel after the first committed). The
      * concurrent case is caught by {@code @Version} when the change is flushed.
      */
-    public void cancel() {
+    public void cancel(String reason, Instant at) {
         if (status != OrderStatus.PLACED) {
             throw new OrderNotCancellableException(id, status);
         }
+        // The request DTO already rejects a blank reason with a 400; this only catches a
+        // caller that bypasses it, which is a bug rather than a client error.
+        if (reason == null || reason.isBlank()) {
+            throw new IllegalArgumentException("A cancellation reason is required");
+        }
         status = OrderStatus.CANCELLED;
+        cancelledAt = at;
+        cancelReason = reason.strip();
+    }
+
+    public Instant getCancelledAt() {
+        return cancelledAt;
+    }
+
+    public String getCancelReason() {
+        return cancelReason;
     }
 }

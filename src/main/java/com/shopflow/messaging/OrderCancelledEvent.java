@@ -3,14 +3,23 @@ package com.shopflow.messaging;
 /**
  * The message notification-service receives when an order is cancelled.
  * <p>
- * PROVISIONAL: same envelope as {@link OrderPlacedEvent}, pending confirmation of the team's
- * event standard and notification-service's contract (SHOP-202). If that changes the shape,
- * this record and {@link OrderEventPublisher#orderCancelled} are the only things to edit.
+ * Fields as agreed with the lead (SHOP-202): the OrderPlaced envelope plus
+ * {@code eventVersion} and {@code reason}.
+ * <p>
+ * {@code eventVersion} is the payload's schema version. Adding an optional field is
+ * compatible and keeps it at 1; removing, renaming or retyping a field is a breaking change
+ * and means 2. {@code occurredAt} is the cancelledAt stored on the order, so the event and the
+ * audit record agree.
  */
 public record OrderCancelledEvent(
         String eventId,
         String eventType,
+        int eventVersion,
         String occurredAt,
         Long orderId,
-        String username
-) {}
+        String username,
+        String reason
+) {
+    public static final String TYPE = "OrderCancelled";
+    public static final int VERSION = 1;
+}

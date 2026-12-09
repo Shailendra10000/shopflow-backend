@@ -194,10 +194,20 @@ got a `201` would believe its retries were being deduplicated when they were not
 
 ### Cancelling an order
 
-`POST /orders/{id}/cancel` moves an order from `PLACED` to `CANCELLED`, puts each line's
-quantity back on its product, and notifies the customer through notification-service. Every
-order response now carries a `status` field: `PLACED`, `SHIPPED`, `DELIVERED` or `CANCELLED`.
+`POST /orders/{id}/cancel` with body `{"reason": "..."}` moves an order from `PLACED` to
+`CANCELLED`, records when and why, puts each line's quantity back on its product, and notifies
+the customer through notification-service. Every order response now carries `status`
+(`PLACED`, `SHIPPED`, `DELIVERED` or `CANCELLED`), plus `cancelledAt` and `cancelReason`, which
+are `null` unless the order is cancelled.
 
+```bash
+curl -X POST localhost:8080/orders/42/cancel -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" -d '{"reason":"Ordered the wrong size"}'
+```
+
+- **A reason is required.** A missing body, a blank reason, or one over 500 characters gives
+  `400`. It is stored, trimmed, in `orders.cancel_reason`. The time goes in `orders.cancelled_at`
+  (`timestamptz`). Both are written once and never changed, so they serve as the audit record.
 - **Owner only.** Admins too get `404` for an order that isn't theirs. They can read any order
   but not cancel it. As with `GET`, "not yours" and "doesn't exist" give the same answer.
 - **Only before it ships.** `CANCELLED`, `SHIPPED` and `DELIVERED` give `409`. Nothing sets
@@ -211,10 +221,20 @@ order response now carries a `status` field: `PLACED`, `SHIPPED`, `DELIVERED` or
   back notifies nobody.
 
 The event goes to `order-cancelled` (configurable via `ORDER_CANCELLED_TOPIC`), keyed by order
-id, with the same envelope as `OrderPlaced`: `eventId`, `eventType`, `occurredAt`, `orderId`,
-`username`. **This shape is provisional** until the team's event standard and
-notification-service's contract are confirmed. Only `OrderCancelledEvent` and
-`OrderEventPublisher.orderCancelled` would change.
+id:
+
+```json
+{"eventId":"…uuid…","eventType":"OrderCancelled","eventVersion":1,
+ "occurredAt":"2026-12-09T10:15:30Z","orderId":42,"username":"alice",
+ "reason":"Ordered the wrong size"}
+```
+
+`occurredAt` is the stored `cancelledAt`, so the event and the audit record agree.
+`eventVersion` is the schema version of this payload. Adding an optional field keeps it at `1`;
+removing, renaming or retyping one is breaking and means `2`. `OrderCancelledEventPayloadTest`
+pins these exact fields, so a contract change can't slip through unnoticed.
+
+Restoring stock on cancel is pending the product owner's confirmation; it wasn't in the ticket.
 
 ---
 
@@ -417,10 +437,11 @@ Honest list of what a reviewer would flag:
   `@TransactionalEventListener(phase = AFTER_COMMIT)`, which removes phantom events; the proper
   one is a transactional outbox. Consumers should be idempotent regardless, since Kafka is
   at-least-once.
-- **`OrderCancelled` is at-most-once, and its shape is provisional.** It is already sent after
-  commit, so it is never phantom. But a broker failure after the commit loses it, with only a
-  log line, and the customer gets no notification. An outbox would close this too. Topic and
-  fields mirror `OrderPlaced` until the team's event standard is confirmed.
+- **`OrderCancelled` is at-most-once.** It is already sent after commit, so it is never
+  phantom. But a broker failure after the commit loses it, with only a log line, and the
+  customer gets no notification. The cancellation itself is safe in `cancelled_at`/`cancel_reason`,
+  so a lost event can be found and re-sent, but nothing does that automatically. An outbox
+  would close this too.
 - **MDC does not reach other threads.** `OrderEventPublisher`'s Kafka callback runs on a
   producer thread, so its success/failure lines carry no `trace.id` — exactly the lines you
   would want to correlate. Fix is to capture `MDC.getCopyOfContextMap()` before `send()` and

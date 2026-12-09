@@ -3,8 +3,16 @@ method: POST
 url: '{{baseUrl}}/orders/{{placedOrderId}}/cancel'
 order: 12000
 headers:
+  - key: Content-Type
+    value: application/json
   - key: Authorization
     value: 'Bearer {{token}}'
+body:
+  type: json
+  content: |-
+    {
+      "reason": "Postman smoke test: ordered by mistake"
+    }
 scripts:
   - type: beforeRequest
     language: text/javascript
@@ -23,4 +31,10 @@ scripts:
         const order = pm.response.json();
         pm.expect(String(order.id)).to.eql(pm.collectionVariables.get('placedOrderId'));
         pm.expect(order.status).to.eql('CANCELLED');
+      });
+
+      pm.test('the reason and time are recorded', function () {
+        const order = pm.response.json();
+        pm.expect(order.cancelReason).to.eql('Postman smoke test: ordered by mistake');
+        pm.expect(Date.parse(order.cancelledAt)).to.not.be.NaN;
       });
