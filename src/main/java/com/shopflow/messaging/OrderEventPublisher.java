@@ -72,7 +72,7 @@ public class OrderEventPublisher {
                 cancellation.cancelledAt().toString(),
                 (long) orderId,
                 cancellation.username(),
-                cancellation.reason()
+                cancellation.reason().name()
         );
 
         String json = objectMapper.writeValueAsString(event);

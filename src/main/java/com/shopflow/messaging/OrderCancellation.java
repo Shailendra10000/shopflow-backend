@@ -1,5 +1,7 @@
 package com.shopflow.messaging;
 
+import com.shopflow.entity.CancellationReason;
+
 import java.time.Instant;
 
 /**
@@ -12,5 +14,5 @@ import java.time.Instant;
  *
  * @param cancelledAt the value stored on the order; sent as the event's occurredAt
  */
-public record OrderCancellation(int orderId, String username, String reason, Instant cancelledAt) {
+public record OrderCancellation(int orderId, String username, CancellationReason reason, Instant cancelledAt) {
 }

@@ -1,5 +1,6 @@
 package com.shopflow.dto;
 
+import com.shopflow.entity.CancellationReason;
 import com.shopflow.entity.OrderStatus;
 
 import java.time.Instant;
@@ -10,10 +11,10 @@ public class OrderResponseDto {
     private int id;
     private OrderStatus status;     // serialized by name: "PLACED", "CANCELLED", ...
     private Instant cancelledAt;    // null unless CANCELLED
-    private String cancelReason;    // null unless CANCELLED
+    private CancellationReason cancelReason;    // null unless CANCELLED
     private List<OrderItemResponseDTO> items;
 
-    public OrderResponseDto(int id, OrderStatus status, Instant cancelledAt, String cancelReason,
+    public OrderResponseDto(int id, OrderStatus status, Instant cancelledAt, CancellationReason cancelReason,
                             List<OrderItemResponseDTO> items) {
         this.id = id;
         this.status = status;
@@ -34,7 +35,7 @@ public class OrderResponseDto {
         return cancelledAt;
     }
 
-    public String getCancelReason() {
+    public CancellationReason getCancelReason() {
         return cancelReason;
     }
 

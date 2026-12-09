@@ -2,6 +2,7 @@ package com.shopflow.service;
 
 import com.shopflow.client.InventoryClient;
 import com.shopflow.dto.OrderItemRequestDTO;
+import com.shopflow.entity.CancellationReason;
 import com.shopflow.entity.Order;
 import com.shopflow.entity.OrderStatus;
 import com.shopflow.entity.Product;
@@ -17,6 +18,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 
 import java.util.ArrayList;
@@ -62,8 +64,9 @@ class OrderCancellationConcurrencyTest {
     @Autowired private OrderRepository orderRepository;
     @Autowired private ProductRepository productRepository;
     @Autowired private UserRepository userRepository;
+    @Autowired private JdbcTemplate jdbcTemplate;
 
-    private static final String REASON = "Ordered the wrong size";
+    private static final CancellationReason REASON = CancellationReason.OUT_OF_STOCK;
 
     private String username;
     private int productId;
@@ -136,6 +139,25 @@ class OrderCancellationConcurrencyTest {
                 .isEqualTo(OrderStatus.PLACED);
         assertThat(stock()).isEqualTo(7);
         verify(orderEventPublisher, never()).orderCancelled(any());
+    }
+
+    /**
+     * Production briefly stored free-text reasons before the enum existed. Reading such a row must
+     * not fail - otherwise every request that loads that customer's orders becomes a 500.
+     */
+    @Test
+    void anOrderCancelledWithALegacyFreeTextReasonStillLoads() {
+        jdbcTemplate.update(
+                "UPDATE orders SET status = 'CANCELLED', cancelled_at = now(), cancel_reason = ? WHERE id = ?",
+                "Ordered the wrong size", orderId);
+
+        Order legacy = orderRepository.findByIdWithProducts(orderId).orElseThrow();
+
+        assertThat(legacy.getStatus()).isEqualTo(OrderStatus.CANCELLED);
+        assertThat(legacy.getCancelReason()).isEqualTo(CancellationReason.CUSTOMER_REQUEST);
+        assertThat(orderRepository.findByUsernameWithProducts(username))
+                .as("the customer's order list loads too")
+                .hasSize(1);
     }
 
     /**

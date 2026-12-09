@@ -11,7 +11,7 @@ body:
   type: json
   content: |-
     {
-      "reason": "Postman smoke test: ordered by mistake"
+      "reason": "OUT_OF_STOCK"
     }
 scripts:
   - type: afterResponse

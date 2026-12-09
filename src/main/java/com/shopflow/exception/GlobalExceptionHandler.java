@@ -5,14 +5,18 @@ import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.http.*;
+import org.springframework.http.converter.HttpMessageNotReadableException;
+import tools.jackson.databind.exc.InvalidFormatException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.context.request.WebRequest;
 import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler;
 
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 /**
  * One place that turns exceptions from ANY controller into a consistent error response:
@@ -42,6 +46,27 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
         pd.setDetail("Request validation failed");
         pd.setProperty("errors", errors);
         return ResponseEntity.status(status).headers(headers).body(pd);
+    }
+
+    // ---------- 400: unreadable body. Same status as Spring's default; a better message when ----------
+    // the problem is an unknown enum value (e.g. a cancel reason), so the client learns what IS
+    // accepted instead of a bare "Failed to read request".
+    @Override
+    protected ResponseEntity<Object> handleHttpMessageNotReadable(HttpMessageNotReadableException ex,
+                                                                  HttpHeaders headers,
+                                                                  HttpStatusCode status,
+                                                                  WebRequest request) {
+        if (ex.getMostSpecificCause() instanceof InvalidFormatException bad
+                && bad.getTargetType() != null && bad.getTargetType().isEnum()) {
+            String accepted = Arrays.stream(bad.getTargetType().getEnumConstants())
+                    .map(Object::toString)
+                    .collect(Collectors.joining(", "));
+            ProblemDetail pd = ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST,
+                    "'" + bad.getValue() + "' is not an accepted value. Accepted: " + accepted);
+            pd.setTitle("Invalid request");
+            return ResponseEntity.badRequest().headers(headers).body(pd);
+        }
+        return super.handleHttpMessageNotReadable(ex, headers, status, request);
     }
 
     // ---------- 404: the thing asked for does not exist ----------

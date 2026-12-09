@@ -1,5 +1,6 @@
 package com.shopflow.messaging;
 
+import com.shopflow.entity.CancellationReason;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.kafka.core.KafkaTemplate;
@@ -36,7 +37,7 @@ class OrderCancelledEventPayloadTest {
         OrderEventPublisher publisher = new OrderEventPublisher(kafka, objectMapper, "order-cancelled");
 
         Instant cancelledAt = Instant.parse("2026-12-09T10:15:30Z");
-        publisher.orderCancelled(new OrderCancellation(42, "alice", "Ordered the wrong size", cancelledAt));
+        publisher.orderCancelled(new OrderCancellation(42, "alice", CancellationReason.FRAUD_SUSPECTED, cancelledAt));
 
         ArgumentCaptor<String> json = ArgumentCaptor.forClass(String.class);
         verify(kafka).send(eq("order-cancelled"), eq("42"), json.capture());   // keyed by order id
@@ -52,7 +53,7 @@ class OrderCancelledEventPayloadTest {
                 .isEqualTo("2026-12-09T10:15:30Z");
         assertThat(event.get("orderId").asLong()).isEqualTo(42L);
         assertThat(event.get("username").asString()).isEqualTo("alice");
-        assertThat(event.get("reason").asString()).isEqualTo("Ordered the wrong size");
+        assertThat(event.get("reason").asString()).as("the enum name, not a label").isEqualTo("FRAUD_SUSPECTED");
         assertThat(event.get("eventId").asString()).isNotBlank();
     }
 
@@ -64,7 +65,7 @@ class OrderCancelledEventPayloadTest {
                 .willReturn(new CompletableFuture<SendResult<String, String>>());
         OrderEventPublisher publisher = new OrderEventPublisher(kafka, objectMapper, "orders.cancelled.v1");
 
-        publisher.orderCancelled(new OrderCancellation(7, "bob", "No longer needed", Instant.now()));
+        publisher.orderCancelled(new OrderCancellation(7, "bob", CancellationReason.CUSTOMER_REQUEST, Instant.now()));
 
         verify(kafka).send(eq("orders.cancelled.v1"), eq("7"), anyString());
     }

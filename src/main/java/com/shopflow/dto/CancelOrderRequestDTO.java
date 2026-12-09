@@ -1,26 +1,28 @@
 package com.shopflow.dto;
 
-import jakarta.validation.constraints.NotBlank;
-import jakarta.validation.constraints.Size;
+import com.shopflow.entity.CancellationReason;
 
 /**
- * Body of POST /orders/{id}/cancel. The reason is required: it is kept on the order for audit
- * and passed to notification-service in the OrderCancelled event.
+ * Optional body of POST /orders/{id}/cancel: {@code {"reason": "OUT_OF_STOCK"}}.
+ * <p>
+ * The body, and the reason in it, may be left out; either means
+ * {@link CancellationReason#DEFAULT}. A value that is not one of the CancellationReason names
+ * fails JSON binding, which GlobalExceptionHandler's base class answers with a 400.
  */
 public class CancelOrderRequestDTO {
 
-    /** Matches the cancel_reason column length on Order. */
-    public static final int MAX_REASON_LENGTH = 500;
+    private CancellationReason reason;
 
-    @NotBlank(message = "A cancellation reason is required")
-    @Size(max = MAX_REASON_LENGTH, message = "The cancellation reason must be at most 500 characters")
-    private String reason;
+    /** The reason given, or the default when none was. Never null. */
+    public CancellationReason reasonOrDefault() {
+        return reason != null ? reason : CancellationReason.DEFAULT;
+    }
 
-    public String getReason() {
+    public CancellationReason getReason() {
         return reason;
     }
 
-    public void setReason(String reason) {
+    public void setReason(CancellationReason reason) {
         this.reason = reason;
     }
 }
