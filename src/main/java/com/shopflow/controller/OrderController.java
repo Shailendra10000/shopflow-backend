@@ -1,5 +1,6 @@
 package com.shopflow.controller;
 
+import com.shopflow.dto.CancelOrderRequestDTO;
 import com.shopflow.dto.OrderItemResponseDTO;
 import com.shopflow.dto.OrderRequestDto;
 import com.shopflow.dto.OrderResponseDto;
@@ -84,7 +85,8 @@ public class OrderController {
                         oi.getUnitPrice()
                 )).toList();
 
-        return new OrderResponseDto(order.getId(), order.getStatus(), items);
+        return new OrderResponseDto(order.getId(), order.getStatus(),
+                order.getCancelledAt(), order.getCancelReason(), items);
     }
 
     /**
@@ -93,11 +95,15 @@ public class OrderController {
      * {@code 404} if the order does not exist or belongs to someone else (the same answer, so
      * other customers' order ids cannot be probed). {@code 409} if it is already cancelled or
      * has shipped. Admins get no exception here: cancelling is the owner's decision.
+     * <p>
+     * The body {@code {"reason": "..."}} is required; a missing body, a blank reason or one over
+     * 500 characters is a {@code 400}.
      */
     @PostMapping("/orders/{id}/cancel")
     public ResponseEntity<OrderResponseDto> cancelOrder(@PathVariable Integer id,
+                                                        @Valid @RequestBody CancelOrderRequestDTO request,
                                                         Authentication authentication) {
-        Order cancelled = orderService.cancelOrder(id, authentication.getName());
+        Order cancelled = orderService.cancelOrder(id, authentication.getName(), request.getReason());
         return ResponseEntity.ok(toResponseDto(cancelled));
     }
 

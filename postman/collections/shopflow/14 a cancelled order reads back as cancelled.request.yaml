@@ -17,3 +17,9 @@ scripts:
       pm.test('it reads back as CANCELLED', function () {
         pm.expect(pm.response.json().status).to.eql('CANCELLED');
       });
+
+      // The audit record is persisted too, not only echoed by the cancel response.
+      pm.test('it keeps the reason it was cancelled with', function () {
+        pm.expect(pm.response.json().cancelReason).to.eql('Postman smoke test: ordered by mistake');
+        pm.expect(pm.response.json().cancelledAt).to.be.a('string');
+      });

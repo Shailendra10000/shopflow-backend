@@ -25,6 +25,6 @@ public class OrderCancelledListener {
 
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
     public void onOrderCancelled(OrderCancellation cancellation) {
-        orderEventPublisher.orderCancelled(cancellation.orderId(), cancellation.username());
+        orderEventPublisher.orderCancelled(cancellation);
     }
 }

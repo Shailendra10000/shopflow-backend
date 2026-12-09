@@ -63,13 +63,16 @@ public class OrderEventPublisher {
      * Keyed by order id, like OrderPlaced, so both events for one order land on the same
      * partition and a consumer sees them in order.
      */
-    public void orderCancelled(int orderId, String username) {
+    public void orderCancelled(OrderCancellation cancellation) {
+        int orderId = cancellation.orderId();
         OrderCancelledEvent event = new OrderCancelledEvent(
                 UUID.randomUUID().toString(),
-                "OrderCancelled",
-                Instant.now().toString(),
+                OrderCancelledEvent.TYPE,
+                OrderCancelledEvent.VERSION,
+                cancellation.cancelledAt().toString(),
                 (long) orderId,
-                username
+                cancellation.username(),
+                cancellation.reason()
         );
 
         String json = objectMapper.writeValueAsString(event);
