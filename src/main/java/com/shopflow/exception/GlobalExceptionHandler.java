@@ -52,7 +52,22 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
         return pd;
     }
 
+    // Also covers "exists but is not yours" - see OrderNotFoundException.
+    @ExceptionHandler(OrderNotFoundException.class)
+    public ProblemDetail handleOrderNotFound(OrderNotFoundException ex) {
+        ProblemDetail pd = ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, ex.getMessage());
+        pd.setTitle("Order not found");
+        return pd;
+    }
+
     // ---------- 409: valid request, but it conflicts with the current state ----------
+    @ExceptionHandler(OrderNotCancellableException.class)
+    public ProblemDetail handleOrderNotCancellable(OrderNotCancellableException ex) {
+        ProblemDetail pd = ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, ex.getMessage());
+        pd.setTitle("Order cannot be cancelled");
+        return pd;
+    }
+
     @ExceptionHandler(UsernameAlreadyExistsException.class)
     public ProblemDetail handleUsernameTaken(UsernameAlreadyExistsException ex) {
         ProblemDetail pd = ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, ex.getMessage());

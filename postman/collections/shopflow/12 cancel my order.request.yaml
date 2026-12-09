@@ -1,0 +1,26 @@
+$kind: http-request
+method: POST
+url: '{{baseUrl}}/orders/{{placedOrderId}}/cancel'
+order: 12000
+headers:
+  - key: Authorization
+    value: 'Bearer {{token}}'
+scripts:
+  - type: beforeRequest
+    language: text/javascript
+    code: |-
+      if (!pm.collectionVariables.get('placedOrderId')) {
+        throw new Error('No placedOrderId captured - "06 place order" did not create an order to cancel.');
+      }
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('a customer can cancel their own order', function () {
+        pm.response.to.have.status(200);
+      });
+
+      pm.test('the response is the order, now CANCELLED', function () {
+        const order = pm.response.json();
+        pm.expect(String(order.id)).to.eql(pm.collectionVariables.get('placedOrderId'));
+        pm.expect(order.status).to.eql('CANCELLED');
+      });

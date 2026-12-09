@@ -56,3 +56,11 @@ scripts:
         // rewrite history. A null here would mean that snapshot stopped happening.
         pm.expect(pm.response.json().items[0].unitPrice).to.be.a('number');
       });
+
+      pm.test('a new order starts as PLACED', function () {
+        pm.expect(pm.response.json().status).to.eql('PLACED');
+      });
+
+      // Kept for "12 cancel my order", which cancels this order - it belongs to the test
+      // account and nothing else in the collection uses it afterwards.
+      pm.collectionVariables.set('placedOrderId', String(pm.response.json().id));

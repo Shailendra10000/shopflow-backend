@@ -1,0 +1,19 @@
+$kind: http-request
+method: GET
+url: '{{baseUrl}}/orders/{{placedOrderId}}'
+order: 14000
+headers:
+  - key: Authorization
+    value: 'Bearer {{token}}'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('the cancelled order can still be fetched', function () {
+        pm.response.to.have.status(200);
+      });
+
+      // The cancellation is persisted, not just reflected in the cancel response.
+      pm.test('it reads back as CANCELLED', function () {
+        pm.expect(pm.response.json().status).to.eql('CANCELLED');
+      });

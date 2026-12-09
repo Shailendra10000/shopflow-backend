@@ -37,3 +37,6 @@ variables:
   - key: productId
     value: ''
     description: Captured by "02 list products" at runtime.
+  - key: placedOrderId
+    value: ''
+    description: Captured by "06 place order"; cancelled by "12 ..." and checked by 13 and 14.

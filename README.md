@@ -96,6 +96,7 @@ src/main/java/com/shopflow/
 | `GET` | `/orders` | `ADMIN` | `200` + all orders |
 | `GET` | `/orders/my` | authenticated | `200` + caller's orders |
 | `GET` | `/orders/{id}` | authenticated | `200` if owner or admin, else `404` |
+| `POST` | `/orders/{id}/cancel` | authenticated, **owner only** | `200` + the order, `404` if not yours, `409` if not cancellable |
 | `GET` | `/actuator/health`, `/actuator/prometheus` | public | probes + metrics |
 
 `GET /orders/{id}` deliberately answers `404` — not `403` — for someone else's order, so the
@@ -191,6 +192,30 @@ Four things make it actually safe rather than approximately safe:
 A malformed key is rejected with `400` rather than ignored — a client that sent a bad key and
 got a `201` would believe its retries were being deduplicated when they were not.
 
+### Cancelling an order
+
+`POST /orders/{id}/cancel` moves an order from `PLACED` to `CANCELLED`, puts each line's
+quantity back on its product, and notifies the customer through notification-service. Every
+order response now carries a `status` field: `PLACED`, `SHIPPED`, `DELIVERED` or `CANCELLED`.
+
+- **Owner only.** Admins too get `404` for an order that isn't theirs. They can read any order
+  but not cancel it. As with `GET`, "not yours" and "doesn't exist" give the same answer.
+- **Only before it ships.** `CANCELLED`, `SHIPPED` and `DELIVERED` give `409`. Nothing sets
+  `SHIPPED`/`DELIVERED` yet; the rule is ready for when fulfilment does.
+- **Stock comes back once.** `Order.cancel()` refuses a second cancel. Two that run at the same
+  moment both read `PLACED`, but `Order` has a `@Version`, so only one `UPDATE` succeeds. The
+  other's transaction, stock included, rolls back, and the caller gets `409`.
+- **The notification waits for the commit.** The service raises an in-process
+  `OrderCancellation`, and `OrderCancelledListener` (`@TransactionalEventListener(AFTER_COMMIT)`)
+  sends `OrderCancelled` to Kafka only once the cancel is saved. A cancel that fails or rolls
+  back notifies nobody.
+
+The event goes to `order-cancelled` (configurable via `ORDER_CANCELLED_TOPIC`), keyed by order
+id, with the same envelope as `OrderPlaced`: `eventId`, `eventType`, `occurredAt`, `orderId`,
+`username`. **This shape is provisional** until the team's event standard and
+notification-service's contract are confirmed. Only `OrderCancelledEvent` and
+`OrderEventPublisher.orderCancelled` would change.
+
 ---
 
 ## Error handling
@@ -203,6 +228,8 @@ so Spring's own errors (unknown URL, wrong method, unparseable JSON) also come b
 |---|---|---|
 | `400` | `@Valid` failure | adds an `errors` map of field → message |
 | `404` | `ProductNotFoundException` | "Product {id} not found" |
+| `404` | `OrderNotFoundException` | "Order {id} not found". Also used for someone else's order |
+| `409` | `OrderNotCancellableException` | already cancelled, shipped/delivered, or lost a concurrent cancel |
 | `409` | `UsernameAlreadyExistsException` | "Username '…' is already taken" |
 | `409` | `InsufficientStockException` | requested vs. available |
 | `409` | `DataIntegrityViolationException` | generic text; real SQL cause goes to logs only |
@@ -283,6 +310,7 @@ No secret is ever in the repo.
 | `JWT_SECRET` | *(required)* | **Base64-encoded, ≥ 32 bytes** for HS256 |
 | `KAFKA_SERVERS` | `localhost:9092` | |
 | `INVENTORY_URL` | `http://localhost:8081` | the `inventory-service` base URL |
+| `ORDER_CANCELLED_TOPIC` | `order-cancelled` | Kafka topic for `OrderCancelled`; provisional name |
 | `DEPLOY_ENV` | `local` | ECS `service.environment` |
 | `APP_VERSION` | `unknown` | ECS `service.version`; set it to the image tag in the deploy |
 | `HOSTNAME` | `unknown` | ECS `service.node.name`; Kubernetes sets it to the pod name |
@@ -389,6 +417,10 @@ Honest list of what a reviewer would flag:
   `@TransactionalEventListener(phase = AFTER_COMMIT)`, which removes phantom events; the proper
   one is a transactional outbox. Consumers should be idempotent regardless, since Kafka is
   at-least-once.
+- **`OrderCancelled` is at-most-once, and its shape is provisional.** It is already sent after
+  commit, so it is never phantom. But a broker failure after the commit loses it, with only a
+  log line, and the customer gets no notification. An outbox would close this too. Topic and
+  fields mirror `OrderPlaced` until the team's event standard is confirmed.
 - **MDC does not reach other threads.** `OrderEventPublisher`'s Kafka callback runs on a
   producer thread, so its success/failure lines carry no `trace.id` — exactly the lines you
   would want to correlate. Fix is to capture `MDC.getCopyOfContextMap()` before `send()` and
