@@ -1,6 +1,7 @@
 package com.shopflow.service;
 
 import com.shopflow.client.InventoryClient;
+import com.shopflow.entity.CancellationReason;
 import com.shopflow.entity.Order;
 import com.shopflow.entity.OrderItem;
 import com.shopflow.entity.OrderStatus;
@@ -25,6 +26,7 @@ import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Optional;
 
@@ -49,7 +51,7 @@ class OrderCancellationTest {
     private static final int ORDER_ID = 42;
     private static final String OWNER = "alice";
     private static final String SOMEONE_ELSE = "mallory";
-    private static final String REASON = "Ordered the wrong size";
+    private static final CancellationReason REASON = CancellationReason.OUT_OF_STOCK;
 
     @Mock private OrderRepository orderRepository;
     @Mock private ProductRepository productRepository;
@@ -86,7 +88,9 @@ class OrderCancellationTest {
     void theOwnerCanCancelAPlacedOrder() {
         ownerCanSee(order);
 
-        Instant before = Instant.now();
+        // Truncated like the service truncates cancelledAt, or a same-microsecond cancel
+        // would look earlier than "before".
+        Instant before = Instant.now().truncatedTo(ChronoUnit.MICROS);
         Order cancelled = orderService.cancelOrder(ORDER_ID, OWNER, REASON);
 
         assertThat(cancelled.getStatus()).isEqualTo(OrderStatus.CANCELLED);
@@ -104,12 +108,14 @@ class OrderCancellationTest {
     }
 
     @Test
-    void theReasonIsStoredWithoutSurroundingWhitespace() {
+    void noReasonMeansCustomerRequest() {
         ownerCanSee(order);
 
-        orderService.cancelOrder(ORDER_ID, OWNER, "  changed my mind \n");
+        orderService.cancelOrder(ORDER_ID, OWNER, null);
 
-        assertThat(order.getCancelReason()).isEqualTo("changed my mind");
+        assertThat(order.getCancelReason()).isEqualTo(CancellationReason.CUSTOMER_REQUEST);
+        verify(applicationEventPublisher).publishEvent(new OrderCancellation(
+                ORDER_ID, OWNER, CancellationReason.CUSTOMER_REQUEST, order.getCancelledAt()));
     }
 
     @Test
@@ -118,7 +124,7 @@ class OrderCancellationTest {
         orderService.cancelOrder(ORDER_ID, OWNER, REASON);
         Instant firstCancelledAt = order.getCancelledAt();
 
-        assertThatThrownBy(() -> orderService.cancelOrder(ORDER_ID, OWNER, "a different reason"))
+        assertThatThrownBy(() -> orderService.cancelOrder(ORDER_ID, OWNER, CancellationReason.FRAUD_SUSPECTED))
                 .isInstanceOf(OrderNotCancellableException.class);
 
         assertThat(order.getCancelReason()).isEqualTo(REASON);

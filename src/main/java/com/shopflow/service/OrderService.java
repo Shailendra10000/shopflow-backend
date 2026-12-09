@@ -2,6 +2,7 @@ package com.shopflow.service;
 
 import com.shopflow.client.InventoryClient;
 import com.shopflow.dto.OrderItemRequestDTO;
+import com.shopflow.entity.CancellationReason;
 import com.shopflow.entity.Order;
 import com.shopflow.entity.OrderItem;
 import com.shopflow.entity.Product;
@@ -131,7 +132,7 @@ public class OrderService {
      * @throws OrderNotCancellableException not PLACED, or lost a race          -> 409
      */
     @Transactional
-    public Order cancelOrder(int orderId, String username, String reason) {
+    public Order cancelOrder(int orderId, String username, CancellationReason reason) {
         Order order = orderRepository.findByIdAndUsernameWithProducts(orderId, username)
                 .orElseThrow(() -> new OrderNotFoundException(orderId));
 

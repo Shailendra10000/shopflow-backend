@@ -73,6 +73,13 @@ public class Order {
     @Column(name = "cancelled_at")
     private Instant cancelledAt;
 
+    // A CancellationReason, stored by name - but mapped as a String on purpose, with the enum
+    // exposed by getCancelReason(). Two reasons:
+    //  - Production briefly stored free-text reasons here. An enum-typed mapping would throw on
+    //    loading those rows; CancellationReason.fromStored() reads them instead.
+    //  - Hibernate generates CHECK (cancel_reason IN (...)) for any enum-typed attribute, but only
+    //    when it CREATES the table, never on production's existing column. Fresh databases would
+    //    then reject values production holds. A String mapping keeps both schemas the same.
     @Column(name = "cancel_reason", length = 500)
     private String cancelReason;
 
@@ -140,25 +147,21 @@ public class Order {
      * This guards the sequential case (a second cancel after the first committed). The
      * concurrent case is caught by {@code @Version} when the change is flushed.
      */
-    public void cancel(String reason, Instant at) {
+    public void cancel(CancellationReason reason, Instant at) {
         if (status != OrderStatus.PLACED) {
             throw new OrderNotCancellableException(id, status);
         }
-        // The request DTO already rejects a blank reason with a 400; this only catches a
-        // caller that bypasses it, which is a bug rather than a client error.
-        if (reason == null || reason.isBlank()) {
-            throw new IllegalArgumentException("A cancellation reason is required");
-        }
         status = OrderStatus.CANCELLED;
         cancelledAt = at;
-        cancelReason = reason.strip();
+        cancelReason = (reason != null ? reason : CancellationReason.DEFAULT).name();
     }
 
     public Instant getCancelledAt() {
         return cancelledAt;
     }
 
-    public String getCancelReason() {
-        return cancelReason;
+    /** Null unless cancelled. */
+    public CancellationReason getCancelReason() {
+        return CancellationReason.fromStored(cancelReason);
     }
 }

@@ -194,7 +194,7 @@ got a `201` would believe its retries were being deduplicated when they were not
 
 ### Cancelling an order
 
-`POST /orders/{id}/cancel` with body `{"reason": "..."}` moves an order from `PLACED` to
+`POST /orders/{id}/cancel`, with an optional body `{"reason": "OUT_OF_STOCK"}`, moves an order from `PLACED` to
 `CANCELLED`, records when and why, puts each line's quantity back on its product, and notifies
 the customer through notification-service. Every order response now carries `status`
 (`PLACED`, `SHIPPED`, `DELIVERED` or `CANCELLED`), plus `cancelledAt` and `cancelReason`, which
@@ -202,12 +202,18 @@ are `null` unless the order is cancelled.
 
 ```bash
 curl -X POST localhost:8080/orders/42/cancel -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" -d '{"reason":"Ordered the wrong size"}'
+  -H "Content-Type: application/json" -d '{"reason":"OUT_OF_STOCK"}'
 ```
 
-- **A reason is required.** A missing body, a blank reason, or one over 500 characters gives
-  `400`. It is stored, trimmed, in `orders.cancel_reason`. The time goes in `orders.cancelled_at`
-  (`timestamptz`). Both are written once and never changed, so they serve as the audit record.
+- **The reason is a code, and optional.** It must be one of `CUSTOMER_REQUEST`, `OUT_OF_STOCK`
+  or `FRAUD_SUSPECTED`. No body, `{}`, or `"reason": null` means `CUSTOMER_REQUEST`. Anything
+  else, including lower case, gives `400` listing the accepted values. The code is stored in
+  `orders.cancel_reason` and the time in `orders.cancelled_at` (`timestamptz`). Both are written
+  once and never changed, so they serve as the audit record.
+- **Older rows still load.** For a short time production accepted free-text reasons.
+  `CancellationReason.fromStored()` reads any stored value that isn't a code as `CUSTOMER_REQUEST`, so
+  those orders load instead of failing with a 500. All of them came through the customer endpoint,
+  so that reading is accurate.
 - **Owner only.** Admins too get `404` for an order that isn't theirs. They can read any order
   but not cancel it. As with `GET`, "not yours" and "doesn't exist" give the same answer.
 - **Only before it ships.** `CANCELLED`, `SHIPPED` and `DELIVERED` give `409`. Nothing sets
@@ -226,10 +232,12 @@ id:
 ```json
 {"eventId":"…uuid…","eventType":"OrderCancelled","eventVersion":1,
  "occurredAt":"2026-12-09T10:15:30Z","orderId":42,"username":"alice",
- "reason":"Ordered the wrong size"}
+ "reason":"OUT_OF_STOCK"}
 ```
 
-`occurredAt` is the stored `cancelledAt`, so the event and the audit record agree.
+`occurredAt` is the stored `cancelledAt`, so the event and the audit record agree. `reason`
+is always present and is one of the three codes. A new code may be added later without bumping
+`eventVersion`, so consumers should treat an unknown code like `CUSTOMER_REQUEST`.
 `eventVersion` is the schema version of this payload. Adding an optional field keeps it at `1`;
 removing, renaming or retyping one is breaking and means `2`. `OrderCancelledEventPayloadTest`
 pins these exact fields, so a contract change can't slip through unnoticed.
@@ -247,6 +255,7 @@ so Spring's own errors (unknown URL, wrong method, unparseable JSON) also come b
 | Status | Trigger | Body detail |
 |---|---|---|
 | `400` | `@Valid` failure | adds an `errors` map of field → message |
+| `400` | unknown enum value in the body (e.g. a cancel `reason`) | names the bad value and lists the accepted ones |
 | `404` | `ProductNotFoundException` | "Product {id} not found" |
 | `404` | `OrderNotFoundException` | "Order {id} not found". Also used for someone else's order |
 | `409` | `OrderNotCancellableException` | already cancelled, shipped/delivered, or lost a concurrent cancel |

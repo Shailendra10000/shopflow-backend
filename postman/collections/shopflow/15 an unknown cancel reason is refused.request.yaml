@@ -1,0 +1,31 @@
+$kind: http-request
+method: POST
+url: '{{baseUrl}}/orders/{{placedOrderId}}/cancel'
+order: 15000
+headers:
+  - key: Content-Type
+    value: application/json
+  - key: Authorization
+    value: 'Bearer {{token}}'
+body:
+  type: json
+  content: |-
+    {
+      "reason": "Ordered the wrong size"
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      // The reason is a code, not free text. The body is read before the order is looked up,
+      // so this is a 400 whatever state the order is in.
+      pm.test('a reason that is not one of the codes is rejected', function () {
+        pm.response.to.have.status(400);
+      });
+
+      pm.test('the error lists the accepted reasons', function () {
+        const detail = pm.response.json().detail;
+        pm.expect(detail).to.include('CUSTOMER_REQUEST');
+        pm.expect(detail).to.include('OUT_OF_STOCK');
+        pm.expect(detail).to.include('FRAUD_SUSPECTED');
+      });

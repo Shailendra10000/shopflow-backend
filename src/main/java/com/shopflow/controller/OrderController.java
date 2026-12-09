@@ -5,6 +5,7 @@ import com.shopflow.dto.OrderItemResponseDTO;
 import com.shopflow.dto.OrderRequestDto;
 import com.shopflow.dto.OrderResponseDto;
 import com.shopflow.dto.ProductResponseDTO;
+import com.shopflow.entity.CancellationReason;
 import com.shopflow.entity.Order;
 import com.shopflow.security.CurrentUser;
 import com.shopflow.service.OrderPlacementService;
@@ -96,14 +97,16 @@ public class OrderController {
      * other customers' order ids cannot be probed). {@code 409} if it is already cancelled or
      * has shipped. Admins get no exception here: cancelling is the owner's decision.
      * <p>
-     * The body {@code {"reason": "..."}} is required; a missing body, a blank reason or one over
-     * 500 characters is a {@code 400}.
+     * The body {@code {"reason": "CUSTOMER_REQUEST" | "OUT_OF_STOCK" | "FRAUD_SUSPECTED"}} is
+     * optional; no body, or no reason in it, means CUSTOMER_REQUEST. Any other value is a
+     * {@code 400}.
      */
     @PostMapping("/orders/{id}/cancel")
     public ResponseEntity<OrderResponseDto> cancelOrder(@PathVariable Integer id,
-                                                        @Valid @RequestBody CancelOrderRequestDTO request,
+                                                        @RequestBody(required = false) CancelOrderRequestDTO request,
                                                         Authentication authentication) {
-        Order cancelled = orderService.cancelOrder(id, authentication.getName(), request.getReason());
+        CancellationReason reason = request != null ? request.reasonOrDefault() : CancellationReason.DEFAULT;
+        Order cancelled = orderService.cancelOrder(id, authentication.getName(), reason);
         return ResponseEntity.ok(toResponseDto(cancelled));
     }
 
